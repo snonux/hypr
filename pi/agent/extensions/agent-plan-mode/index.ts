@@ -639,7 +639,7 @@ Workflow:
 2. Only use ${DO_CLI_REF} to load project-scoped tasks when the current task is missing, parked, completed, or you are ready to pick the next task.
 3. Use priority first, then urgency, as the stable ordering rule. Use the requested selection strategy only as a tie-breaker or framing hint.
 4. Start the chosen task. For a bug fix or behaviour change, write the test first and see it fail, then record it: '${DO_CLI_REF} annotate <id> \"Red first: <test> failed with <message>\"'. Then make the smallest change that passes.
-5. Run only the tests for what you changed; run the full suite at most once, at the end. Annotate once per milestone, not per step.
+5. Run only the tests for what you changed; run the full suite and the project's lint once, at the end, and leave lint clean. Annotate once per milestone, not per step.
 6. Self-review your own changes before any completion step.
 7. After self-review, if the subagent tool is available, use it to run one independent fresh-context review of the completed changes.
 8. Fix every blocking finding (wrong behaviour, failing or false-pass test, missing test for an acceptance criterion). Run a second review only to confirm blocking fixes; never a third. Then commit only the files you changed, by explicit path: never 'git add -A' or 'git add .'.
