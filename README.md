@@ -221,7 +221,6 @@ Source `hypr.fish` or copy the abbreviations into your Fish config:
 
 ```fish
 abbr pi-hyperstack         pi --model hyperstack1/Qwen/Qwen3.8-27B-FP8
-abbr pi-hyperstack-coder   pi --model hyperstack1/Qwen/Qwen3.8-27B-FP8
 abbr pi-hyperstack-qwen38  pi --model hyperstack1/Qwen/Qwen3.8-27B-FP8
 abbr pi-hyperstack-qwen36  pi --model hyperstack1/Qwen/Qwen3.6-27B-FP8
 abbr pi-hyperstack-gemma4  pi --model hyperstack2/cyankiwi/gemma-4-31B-it-AWQ-4bit
@@ -235,7 +234,6 @@ Then launch a session after the VM(s) are up:
 
 ```fish
 pi-hyperstack            # Qwen3.8 27B FP8 on VM1 (default)
-pi-hyperstack-coder      # Qwen3.8 27B FP8 on VM1
 pi-hyperstack-qwen38     # Qwen3.8 27B FP8 on VM1
 pi-hyperstack-qwen36     # Qwen3.6 27B FP8 fallback preset on VM1
 piq38flash              # Qwen3.8 Flash Next INT4 on VM2 (default)
@@ -463,7 +461,7 @@ ruby hyperstack.rb test --vm 1
 ruby hyperstack.rb test --vm 2
 
 # Launch Pi coding agents — one per terminal
-pi-hyperstack-coder   # fish abbreviation → Qwen3.8 27B FP8 on VM1
+pi-hyperstack         # fish abbreviation → Qwen3.8 27B FP8 on VM1
 pi-hyperstack-qwen36     # fish abbreviation → Qwen3.6 27B FP8 fallback on VM1
 piq38flash              # fish abbreviation → Qwen3.8 Flash Next INT4 on VM2
 

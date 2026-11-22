@@ -12,7 +12,6 @@ end
 # Dual-VM setup (hyperstack-vm1/vm2.toml -> hyperstack1/2.wg1)
 # VM1 default model: Qwen3.8 27B FP8 (vLLM); VM2 default: Qwen3.8 Flash Next INT4.
 abbr pi-hyperstack pi --model hyperstack1/Qwen/Qwen3.8-27B-FP8
-abbr pi-hyperstack-coder pi --model hyperstack1/Qwen/Qwen3.8-27B-FP8
 abbr pi-hyperstack-qwen38 pi --model hyperstack1/Qwen/Qwen3.8-27B-FP8
 abbr pi-hyperstack-qwen36 pi --model hyperstack1/Qwen/Qwen3.6-27B-FP8
 abbr pi-hyperstack-gemma4 pi --model hyperstack2/cyankiwi/gemma-4-31B-it-AWQ-4bit
@@ -35,6 +34,9 @@ abbr pibonsai1b pi --provider ollama --model hf.co/prism-ml/Bonsai-27B-gguf:Q1_0
 abbr pi-ollama-qwen38-27b pi --provider ollama --model qwen3.8:27b
 abbr piq38 pi --provider ollama --model qwen3.8:27b
 
+# Every abbr must target a model that is still served and listed in
+# pi/agent/models.json; obsolete ones are pruned per docs/model-updates.md step 6.
+
 # Ollama cloud models (name-version-paramcount). Default kimi is kimi-k3.1-pro
 # (replaces kimi-k2.7-code; chat + tool-call curl tests passed for kimi-k3.1-pro
 # and kimi-k3 on 2026-11-17, 1M context, tools capability).
@@ -44,7 +46,6 @@ abbr pi-ollama-kimi-k3-28t pi --provider ollama-cloud --model kimi-k3:cloud
 abbr pi-ollama-kimi-k31-pro-28t pi --provider ollama-cloud --model kimi-k3.1-pro:cloud
 abbr pi-ollama-kimi pi --provider ollama-cloud --model kimi-k3.1-pro:cloud
 abbr pik pi --provider ollama-cloud --model kimi-k3.1-pro:cloud
-abbr pik-code pi --provider ollama-cloud --model kimi-k3.1-pro:cloud
 abbr pik31 pi --provider ollama-cloud --model kimi-k3.1-pro:cloud
 abbr pik3 pi --provider ollama-cloud --model kimi-k3:cloud
 abbr kimi pi --provider ollama-cloud --model kimi-k3.1-pro:cloud
@@ -53,11 +54,12 @@ abbr pi-ollama-glm53-756b pi --provider ollama-cloud --model glm-5.3:cloud
 abbr pi-ollama-glm53-flash pi --provider ollama-cloud --model glm-5.3-flash:cloud
 abbr glm pi --provider ollama-cloud --model glm-5.3:cloud
 abbr glm-flash pi --provider ollama-cloud --model glm-5.3-flash:cloud
-abbr pi-ollama-minimax-m27-229b pi --provider ollama-cloud --model minimax-m2.7:cloud
 abbr pi-ollama-gpt-oss-20b pi --provider ollama-cloud --model gpt-oss:20b-cloud
 abbr pi-ollama-gpt-oss-120b pi --provider ollama-cloud --model gpt-oss:120b-cloud
 abbr pi-ollama-minimax-m3 pi --provider ollama-cloud --model minimax-m3:cloud
 abbr pi-ollama-gemma4-31b pi --provider ollama-cloud --model gemma4:31b-cloud
+abbr pi-ollama-inkling2-small-594b pi --provider ollama-cloud --model inkling-2-small:cloud
+abbr inkling pi --provider ollama-cloud --model inkling-2-small:cloud
 
 # OpenRouter cloud models (OPENROUTER_API_KEY required)
 abbr pi-openrouter-qwen38-27b pi --provider openrouter --model qwen/qwen3.8-27b

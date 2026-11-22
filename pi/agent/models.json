@@ -854,22 +854,6 @@
           "maxTokens": 131072
         },
         {
-          "id": "minimax-m2.7:cloud",
-          "name": "minimax-m2.7 229B [ollama]",
-          "reasoning": true,
-          "input": [
-            "text"
-          ],
-          "cost": {
-            "input": 0,
-            "output": 0,
-            "cacheRead": 0,
-            "cacheWrite": 0
-          },
-          "contextWindow": 196608,
-          "maxTokens": 128000
-        },
-        {
           "id": "gpt-oss:20b-cloud",
           "name": "gpt-oss 20B [ollama]",
           "reasoning": true,
@@ -917,6 +901,23 @@
           },
           "contextWindow": 524288,
           "maxTokens": 128000
+        },
+        {
+          "id": "inkling-2-small:cloud",
+          "name": "inkling 2 small 594B [ollama]",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 1048576,
+          "maxTokens": 32768
         }
       ]
     },

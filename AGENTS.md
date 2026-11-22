@@ -15,4 +15,13 @@ configuration reference.
 | [docs/state-file.md](docs/state-file.md) | `.hyperstack-vmN-state.json` fields and what they mean |
 | [docs/speculative-decoding.md](docs/speculative-decoding.md) | MTP speculative decoding for Qwen3.8: config, `--no-speculative`, benchmark results |
 | [docs/pi-model-costs.md](docs/pi-model-costs.md) | Why pi's status-bar cost drifts from OpenRouter prices and how to fix it |
-| [docs/model-updates.md](docs/model-updates.md) | Swapping Ollama cloud models: verify the tag, test chat + tools, update `models.json` and fish abbrs |
+| [docs/model-updates.md](docs/model-updates.md) | Adding or swapping Ollama cloud models: verify the tag, test chat + tools, update `models.json`, always add fish abbrs; cleanup of obsolete abbrs |
+
+## Standing rules
+
+- Every model you add to `pi/agent/models.json` gets a fish abbreviation in
+  `hypr.fish` (one descriptive name, one short name). See docs/model-updates.md, step 4.
+- Every cleanup session removes obsolete fish abbreviations. Those are aliases whose
+  model is retired, missing from `models.json`/VM presets, or whose name no longer
+  matches its target. Also remove retired models from `models.json` and fix README
+  mentions. See docs/model-updates.md, step 6.
