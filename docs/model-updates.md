@@ -138,6 +138,11 @@ When a model is retired, remove both its abbreviations and its `models.json` ent
 docs) for the removed alias names and fix any mentions. Removed 2026-11-22:
 `pi-ollama-minimax-m27-229b` (retired 2026-11-09), `pik-code`, `pi-hyperstack-coder`.
 
+While at it, compare each entry's `contextWindow` with the context length `api/show`
+reports: a value above the real limit lets pi overfill the context. Checked
+2026-11-27: all 11 `ollama-cloud` models live and passing chat + tool tests, nothing
+retired; `minimax-m3` corrected from 524288 to 512000.
+
 ## Caveats
 
 - Replacing an entry in step 3 deletes the old one: if old pi sessions reference
