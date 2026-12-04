@@ -14,6 +14,11 @@ end
 abbr pi-hyperstack pi --model hyperstack1/Qwen/Qwen3.8-27B-FP8
 abbr pi-hyperstack-qwen38 pi --model hyperstack1/Qwen/Qwen3.8-27B-FP8
 abbr pi-hyperstack-qwen36 pi --model hyperstack1/Qwen/Qwen3.6-27B-FP8
+# Qwen4 35B-A3B is a VM1 preset that needs an H100 (see hyperstack-vm1.toml):
+#   ruby hyperstack.rb --vm 1 create --flavor n3-H100x1 --model qwen4-35b-a3b  (or n3-H100x1-spot)
+abbr pi-hyperstack-qwen4-35b pi --model hyperstack1/Qwen/Qwen4-35B-A3B-FP8
+abbr piq4moe pi --model hyperstack1/Qwen/Qwen4-35B-A3B-FP8
+abbr hyperstack1-qwen4-35b ruby ~/git/hypr/hyperstack.rb --vm 1 model switch qwen4-35b-a3b
 abbr pi-hyperstack-gemma4 pi --model hyperstack2/cyankiwi/gemma-4-31B-it-AWQ-4bit
 abbr pi-hyperstack-qwen38-flash-next pi --model hyperstack2/Jon-Nielsen/Qwen3.8-Flash-Next-AWQ-INT4-FP8PLE
 abbr piq38flash pi --model hyperstack2/Jon-Nielsen/Qwen3.8-Flash-Next-AWQ-INT4-FP8PLE

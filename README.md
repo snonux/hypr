@@ -335,7 +335,7 @@ ruby hyperstack.rb --vm 1 model switch qwen38-27b
 ruby hyperstack.rb --vm 2 model switch qwen38-27b
 ```
 
-Available presets (`qwen36-35b-a3b` is VM1-only and `qwen38-flash-next` is VM2-only; a few are tuned per VM):
+Available presets (`qwen4-35b-a3b` is VM1-only and needs an H100, `qwen38-flash-next` is VM2-only; a few are tuned per VM):
 
 | Preset | Model | VRAM | Context |
 |---|---|---|---|
@@ -343,7 +343,7 @@ Available presets (`qwen36-35b-a3b` is VM1-only and `qwen38-flash-next` is VM2-o
 | `qwen38-flash-next` | Qwen3.8 Flash Next AWQ INT4 + FP8 PLE (VM2 default) | CPU offload required; see below | 32K |
 | `gemma4-31b` | Gemma 4 31B IT (AWQ-4bit) | ~19 GB | 32K–128K (see TOML) |
 | `nemotron-super` | Nemotron-3-Super 120B (Mamba+MoE, 12B active) | ~60–74 GB | 32K (vm1) / 131K (vm2) |
-| `qwen36-35b-a3b` | Qwen3.6-35B-A3B MoE (AWQ 4-bit, 3B active) | ~23 GiB weights | 65K |
+| `qwen4-35b-a3b` | Qwen4-35B-A3B MoE (FP8, 3B active), MTP speculative decoding on; H100+ only | ~40 GB weights + 20.5 GB n-gram table in host RAM | 262K (1M native) |
 | `qwen36-27b` | Qwen3.6 27B FP8 | ~29 GiB weights | 262K |
 | `qwen25-coder-32b` | Qwen2.5-Coder-32B-Instruct (AWQ) | ~18 GB | 32K |
 | `qwen3-coder-30b` | Qwen3-Coder-30B-A3B (MoE, AWQ) | ~18 GB | 65K |

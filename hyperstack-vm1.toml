@@ -101,23 +101,37 @@ extra_vllm_args = ["--reasoning-parser", "qwen3"]
 # Disable per run with --no-speculative.
 speculative_config = { method = "mtp", num_speculative_tokens = 3 }
 
-# Qwen3.6-35B-A3B AWQ — hybrid MoE (3B active / 35B total) on L40 48GB.
-# Uses cyankiwi's AWQ 4-bit checkpoint (~25 GB / ~23 GiB weights on disk); Qwen publishes no
-# AWQ build of this model, only the full-precision and FP8 ones.
-# Disables chunked prefill as a mitigation for vLLM issue #41726.
-[vllm.presets.qwen36-35b-a3b]
-model = "cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit"
-container_name = "vllm_qwen36_moe"
-max_model_len = 65536
+# Qwen4-35B-A3B FP8 — multimodal MoE (3B active / 35B total, plus 20B n-gram embeddings
+# and a 2B MTP head); replaces the Qwen3.6-35B-A3B preset. Released 2026-12-03.
+# Follows the official vLLM recipe (recipes.vllm.ai/Qwen/Qwen4-35B-A3B, hardware=h100):
+# - Needs the dedicated vllm/vllm-openai:qwen4 image and the qwen4 tool/reasoning parsers.
+# - H100 or newer: the recipe lists no Ampere support (FP8 weights + native NVFP4 KV cache),
+#   so create the VM with '--flavor n3-H100x1' for this preset, not the A100 default.
+# - ~40 GB FP8 weights on the GPU; the 20.5 GB n-gram table is offloaded to host RAM.
+# - The model is trained for an NVFP4 KV cache (QAT); the sparse-attention indexer uses FP8.
+# - Context is 1M natively; capped at 262K like the other presets to keep KV + startup lean.
+# Tested 2026-12-04 on n3-H100x1-spot (on-demand H100 was sold out): ~40 GiB weights,
+# 29.7 GiB KV cache = 3.39M tokens (12.9x concurrency at 262K), ~254 tok/s single stream
+# with MTP (mean acceptance length ~2.6), tool calling + reasoning split working.
+[vllm.presets.qwen4-35b-a3b]
+model = "Qwen/Qwen4-35B-A3B-FP8"
+container_name = "vllm_qwen4_35b_a3b"
+max_model_len = 262144
 gpu_memory_utilization = 0.92
 tensor_parallel_size = 1
-tool_call_parser = "qwen3_coder"
-docker_image = "vllm/vllm-openai:nightly"
+tool_call_parser = "qwen4"
+trust_remote_code = true
+docker_image = "vllm/vllm-openai:qwen4"
+extra_docker_env = ["VLLM_USE_RUST_FRONTEND=1"]
 extra_vllm_args = [
-  "--reasoning-parser", "qwen3",
-  "--kv-cache-dtype", "turboquant_k8v4",
-  "--no-enable-chunked-prefill"
+  "--reasoning-parser", "qwen4",
+  "--kv-cache-dtype", "nvfp4",
+  "--attention-config.indexer_kv_dtype", "fp8",
+  "--disable-flashinfer-autotune"
 ]
+# Built-in MTP head drafts 3 tokens; index_share_for_mtp_iteration reuses the sparse-attention
+# index across draft steps (per the recipe). Disable per run with --no-speculative.
+speculative_config = { method = "mtp", num_speculative_tokens = 3, index_share_for_mtp_iteration = true }
 
 # Qwen3.6-27B FP8 — dense 27B multimodal model with native 262K context.
 # A100/H100 fallback preset (predecessor of the Qwen3.8 default); same qwen3 reasoning
