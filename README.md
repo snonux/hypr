@@ -53,6 +53,10 @@ Runs two A100 VMs concurrently — each serving a different model — with [Pi](
 **WireGuard topology:**
 - Interface `wg1` on earth carries traffic to **both** VMs simultaneously
 - earth is `192.168.3.2`; VM1 is `.1`; VM2 is `.3`; tunnel port is `56710/udp`
+- zen is a second client, `192.168.3.4`: `wg1-setup.sh` adds its peer to every
+  VM and updates zen's own `wg1.conf` over SSH (`HYPERSTACK_WG1_ZEN`, default
+  `10.30.0.172`; empty skips zen). zen's key stays on zen; its public key is
+  cached in `~/.config/hypr/wg1-zen.pub`. A zen failure only warns.
 - Adding VM2 to an existing wg1 tunnel: `wg1-setup.sh` adds a second `[Peer]` block without disturbing VM1
 - vLLM on each VM listens on `0.0.0.0:11434`, firewalled to `192.168.3.0/24` (WireGuard subnet only)
 - Pi connects directly to each VM's vLLM over the tunnel — no proxy or load balancer

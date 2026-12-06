@@ -128,3 +128,20 @@ curl -s -4 https://ifconfig.me
 
 If they differ, update the Hyperstack security group via the web console or re-run
 `create --replace` so the rules are refreshed with the new IP.
+
+## zen as a second wg1 client
+
+`wg1-setup.sh` gives every VM a second `[Peer]` for zen (`192.168.3.4/32`)
+and then edits zen's `/etc/wireguard/wg1.conf` over SSH, the same way it edits
+earth's: first VM drops old peers, later VMs replace only their own block.
+zen generates and keeps its own private key; earth caches only zen's public
+key (`~/.config/hypr/wg1-zen.pub`).
+
+- zen offline during `create`: the VM still admits zen (cached key), but zen
+  has no peer for it. Re-run `./wg1-setup.sh <VM_IP> [SERVER_WG_IP]` once zen
+  is back (this regenerates the VM's keys and reconfigures earth too).
+- zen on another address: `HYPERSTACK_WG1_ZEN=<ssh target>`; empty skips zen.
+- `delete` prunes only earth's `wg1.conf`; zen's stale peer is harmless and
+  goes with the next first-VM setup.
+- Check from zen: `sudo wg show wg1` (handshake) and
+  `curl http://hyperstack1.wg1:11434/v1/models`.

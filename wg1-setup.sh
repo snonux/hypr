@@ -21,6 +21,8 @@
 #   +----------------+                      +------------------+
 #   | earth (client) |                      | hyperstack1 (VM) |
 #   | 192.168.3.2    |<--- WireGuard --->   | 192.168.3.1      |
+#   | zen (client)   |                      |                  |
+#   | 192.168.3.4    |<--- WireGuard --->   |                  |
 #   +----------------+     tunnel           +------------------+
 #        |                                  | vLLM  :11434     |
 #        |                                  +------------------+
@@ -50,6 +52,18 @@
 #     - Opens UFW ports: 56710/udp (WireGuard), 11434/tcp from 192.168.3.0/24
 #     - Starts wg-quick@wg1
 #
+#   On zen (second client, over SSH, best effort):
+#     zen keeps its own wg1 key pair in /etc/wireguard/wg1.conf (created on zen
+#     on first use; the private key never leaves zen). Every VM gets a second
+#     [Peer] for zen's public key (AllowedIPs 192.168.3.4/32), and zen's
+#     wg1.conf gets this VM's peer block like earth's (first VM: all old peers
+#     dropped), its /etc/hosts the WG_HOSTNAME row, and wg-quick@wg1 restarted.
+#     HYPERSTACK_WG1_ZEN is zen's SSH target (default: its current DHCP lease,
+#     10.30.0.172; set it empty to skip zen). The public key is cached in
+#     ~/.config/hypr/wg1-zen.pub, so a VM created while zen is offline still
+#     admits zen; re-run the script later to give zen the VM's endpoint.
+#     A zen failure only warns: earth's tunnel is set up regardless.
+#
 #   On earth (locally):
 #     - Installs WireGuard if not present (dnf)
 #     - Creates or updates /etc/wireguard/wg1.conf (see above)
@@ -72,6 +86,10 @@ WG_INTERFACE="wg1"
 WG_PORT="56710"
 DEFAULT_SERVER_WG_IP="192.168.3.1"
 CLIENT_WG_IP="192.168.3.2"
+# zen: second client (see header). An empty HYPERSTACK_WG1_ZEN skips it.
+ZEN_WG_IP="192.168.3.4"
+ZEN_SSH_TARGET="${HYPERSTACK_WG1_ZEN-10.30.0.172}"
+ZEN_PUBKEY_CACHE="${HOME}/.config/hypr/wg1-zen.pub"
 SUBNET_MASK="24"
 SSH_USER="ubuntu"
 SSH_PORT="${HYPERSTACK_SSH_PORT:-22}"
@@ -129,44 +147,25 @@ scp_vm() {
     scp "${SCP_BASE_OPTS[@]}" "$@"
 }
 
-# Updates or adds a [Peer] block in the existing /etc/wireguard/wg1.conf.
-# Preserves the [Interface] section and any other peers; only the block for
-# SERVER_WG_IP (matched by AllowedIPs) is replaced.
-# Uses python3 for safe regex-based TOML-like block manipulation.
-update_peer_in_client_config() {
-    local server_ip="$1"
-    local server_pubkey="$2"
-    local vm_ip="$3"
-    local tmpfile conf_copy
-    tmpfile=$(mktemp)
-    conf_copy=$(mktemp)
+# PEER_EDITOR edits a client's wg1.conf in place (run as root, on earth with
+# sudo or on zen over SSH, so private keys never leave their host). It keeps
+# the [Interface] section and replaces the [Peer] block of SERVER_WG_IP
+# (matched by AllowedIPs); with reset=1 (first VM) it drops every old peer.
+# Usage: python3 - CONF SERVER_IP SERVER_PUBKEY VM_IP WG_PORT RESET
+PEER_EDITOR=$(cat << 'PYEOF'
+import os, re, sys
 
-    # /etc/wireguard/wg1.conf is root-owned; read it via sudo into a user-readable temp copy.
-    if ! sudo cat /etc/wireguard/wg1.conf > "$conf_copy" 2>/dev/null; then
-        print_error "Cannot read /etc/wireguard/wg1.conf. Run wg1-setup.sh for VM1 (192.168.3.1) first."
-        rm -f "$tmpfile" "$conf_copy"
-        return 1
-    fi
-
-    python3 - "$server_ip" "$server_pubkey" "$vm_ip" "$WG_PORT" "$conf_copy" "$tmpfile" << 'PYEOF'
-import sys, re
-
-server_ip, server_pubkey, vm_ip, wg_port, conf_copy, tmpfile = sys.argv[1:]
-
-with open(conf_copy) as f:
+path, server_ip, server_pubkey, vm_ip, wg_port, reset = sys.argv[1:]
+with open(path) as f:
     content = f.read()
-
-if not content.strip():
-    print("ERROR: wg1.conf is empty. Run wg1-setup.sh for VM1 (192.168.3.1) first.", file=sys.stderr)
-    sys.exit(1)
+if '[Interface]' not in content:
+    sys.exit(f"ERROR: {path} has no [Interface]. Run wg1-setup.sh for VM1 (192.168.3.1) first.")
 
 # Split into sections: [Interface] block + any [Peer] blocks.
-# Each section starts with a [ header; split on newline-[ boundaries.
 parts = re.split(r'(?=\n\[)', content)
-
-# Remove any existing [Peer] block whose AllowedIPs matches server_ip/32.
-kept = [p for p in parts if not (re.search(r'^\[Peer\]', p.lstrip()) and f'AllowedIPs = {server_ip}/32' in p)]
-
+kept = [p for p in parts
+        if not (p.lstrip().startswith('[Peer]')
+                and (reset == '1' or f'AllowedIPs = {server_ip}/32' in p))]
 new_peer = f"""
 [Peer]
 # hyperstack VM ({server_ip})
@@ -174,22 +173,75 @@ PublicKey = {server_pubkey}
 Endpoint = {vm_ip}:{wg_port}
 AllowedIPs = {server_ip}/32
 PersistentKeepalive = 25"""
-
 result = ''.join(kept).rstrip('\n') + '\n' + new_peer + '\n'
 
-with open(tmpfile, 'w') as f:
+# Written beside the original with mode 0600, then renamed over it.
+tmp = path + '.tmp'
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'w') as f:
     f.write(result)
+os.replace(tmp, path)
 print('peer-updated-ok')
 PYEOF
+)
 
-    local rc=$?
-    rm -f "$conf_copy"
-    if [[ $rc -eq 0 ]]; then
-        sudo cp "${tmpfile}" /etc/wireguard/wg1.conf
-        sudo chmod 600 /etc/wireguard/wg1.conf
+# Updates or adds this VM's [Peer] block in earth's /etc/wireguard/wg1.conf.
+update_peer_in_client_config() {
+    local server_ip="$1" server_pubkey="$2" vm_ip="$3"
+    if ! sudo test -s /etc/wireguard/wg1.conf; then
+        print_error "Cannot read /etc/wireguard/wg1.conf. Run wg1-setup.sh for VM1 (192.168.3.1) first."
+        return 1
     fi
-    rm -f "${tmpfile}"
-    return $rc
+    printf '%s\n' "$PEER_EDITOR" | sudo python3 - /etc/wireguard/wg1.conf \
+        "$server_ip" "$server_pubkey" "$vm_ip" "$WG_PORT" 0
+}
+
+# zen's login shell is fish: remote commands stay simple words, anything
+# with shell syntax goes through "sh -s" on stdin.
+zen_ssh() {
+    ssh -o ConnectTimeout=8 -o BatchMode=yes "$ZEN_SSH_TARGET" "$@"
+}
+
+# Prints zen's wg1 public key: read on zen (creating its [Interface] and key
+# pair on first use; the private key is generated and kept on zen), cached
+# for when zen is offline. Prints nothing when zen is skipped or unknown.
+zen_public_key() {
+    [[ -n "$ZEN_SSH_TARGET" ]] || return 0
+    local key
+    key=$(zen_ssh sh -s 2>/dev/null << EOF
+set -eu
+f=/etc/wireguard/wg1.conf
+if ! sudo test -e "\$f"; then
+    sudo mkdir -p -m 700 /etc/wireguard
+    k=\$(wg genkey)
+    printf '[Interface]\n# zen: second wg1 client (hypr wg1-setup.sh)\nAddress = ${ZEN_WG_IP}/${SUBNET_MASK}\nPrivateKey = %s\n' "\$k" \
+        | sudo install -m 600 /dev/stdin "\$f"
+fi
+sudo awk '/^PrivateKey/ {print \$3; exit}' "\$f" | wg pubkey
+EOF
+    ) || key=""
+    if [[ -n "$key" ]]; then
+        mkdir -p "$(dirname "$ZEN_PUBKEY_CACHE")"
+        printf '%s\n' "$key" > "$ZEN_PUBKEY_CACHE"
+    elif [[ -s "$ZEN_PUBKEY_CACHE" ]]; then
+        key=$(cat "$ZEN_PUBKEY_CACHE")
+    fi
+    printf '%s' "$key"
+}
+
+# Gives zen this VM's peer, its hosts row and a restarted tunnel. Each step
+# returns on failure: set -e does not apply inside an "if" condition.
+setup_zen_client() {
+    local reset=0
+    [[ "$IS_FIRST_VM" == "true" ]] && reset=1
+    printf '%s\n' "$PEER_EDITOR" | zen_ssh sudo python3 - /etc/wireguard/wg1.conf \
+        "$SERVER_WG_IP" "$SERVER_PUBLIC_KEY" "$VM_IP" "$WG_PORT" "$reset" || return 1
+    zen_ssh sh -s << EOF || return 1
+set -eu
+sudo sed -i "/[[:space:]]${WG_HOSTNAME_ESCAPED}\$/d" /etc/hosts
+echo "${SERVER_WG_IP} ${WG_HOSTNAME}" | sudo tee -a /etc/hosts > /dev/null
+sudo systemctl restart wg-quick@wg1
+EOF
 }
 
 # Validate arguments
@@ -273,6 +325,21 @@ PrivateKey = ${SERVER_PRIVATE_KEY}
 PublicKey = ${CLIENT_PUBLIC_KEY}
 AllowedIPs = ${CLIENT_WG_IP}/32
 EOF
+
+# zen (second client), when its public key is known; see zen_public_key.
+ZEN_PUBLIC_KEY=$(zen_public_key)
+if [[ -n "$ZEN_PUBLIC_KEY" ]]; then
+    cat >> "$TMPDIR/server-wg1.conf" << EOF
+
+[Peer]
+# zen (client)
+PublicKey = ${ZEN_PUBLIC_KEY}
+AllowedIPs = ${ZEN_WG_IP}/32
+EOF
+    print_success "zen peer added to server config (${ZEN_WG_IP})"
+elif [[ -n "$ZEN_SSH_TARGET" ]]; then
+    print_warning "zen unreachable at ${ZEN_SSH_TARGET} and no cached key: VM admits earth only"
+fi
 
 print_success "Server config created (server IP: ${SERVER_WG_IP})"
 
@@ -382,6 +449,16 @@ sudo systemctl stop  wg-quick@wg1 2>/dev/null || true
 sudo systemctl start wg-quick@wg1
 print_success "wg1 restarted locally"
 
+if [[ -n "$ZEN_PUBLIC_KEY" ]]; then
+    echo ""
+    echo "=== Setting up zen (${ZEN_SSH_TARGET}, tunnel IP ${ZEN_WG_IP}) ==="
+    if setup_zen_client; then
+        print_success "zen: peer, /etc/hosts and wg1 updated"
+    else
+        print_warning "zen not updated (offline?): the VM admits zen; re-run this script to give zen its peer"
+    fi
+fi
+
 echo ""
 echo "=============================================="
 print_success "Setup complete!"
@@ -390,6 +467,7 @@ echo ""
 echo "WireGuard wg1 tunnel peer active:"
 echo "  hyperstack VM (server): ${SERVER_WG_IP} (${WG_HOSTNAME})"
 echo "  earth (client):         ${CLIENT_WG_IP}"
+if [[ -n "$ZEN_PUBLIC_KEY" ]]; then echo "  zen (client):           ${ZEN_WG_IP}"; fi
 echo ""
 echo "=== Verification commands ==="
 echo ""

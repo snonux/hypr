@@ -32,7 +32,7 @@ connect_timeout_sec = 10
 wireguard_udp_port = 56710
 wireguard_subnet = "192.168.3.0/24"
 # VM2 gets the third server-side WireGuard IP (skipping .2 which is the earth client).
-# earth (client) is 192.168.3.2; VM1 is 192.168.3.1; VM2 is 192.168.3.3.
+# earth (client) is 192.168.3.2, zen (second client) 192.168.3.4; VM1 is 192.168.3.1; VM2 is 192.168.3.3.
 wireguard_server_ip = "192.168.3.3"
 # Secure default: "auto" resolves your current public egress IP to /32 at runtime.
 # Override with explicit CIDRs if you deploy from multiple networks or want broader access.
