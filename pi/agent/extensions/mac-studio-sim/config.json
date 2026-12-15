@@ -1,30 +1,57 @@
 {
   "label": "sim M5 Max 64GB",
-  "upstream": { "provider": "openrouter", "model": "qwen/qwen4-35b-a3b" },
-  "upstreamRouting": { "sort": "latency" },
-  "simModelId": "qwen4-35b-a3b",
-  "charsPerToken": 3.6,
   "overheadMs": 150,
-  "measured": {
-    "source": "Qwen4-35B-A3B oQ4e (4-bit), oMLX 0.8.6rc1, M5 Max 40-core GPU 64 GB, MTP off, n-gram table in RAM, cold prompts: github.com/jundot/omlx/issues/6205. Past 64K the trend is extrapolated (no measurement on this configuration).",
-    "prefill": [[1024, 3591], [4096, 5843], [8192, 6153], [16384, 6107], [32768, 6019], [65536, 5929]],
-    "generation": [[1024, 123.3], [4096, 125.8], [8192, 122.5], [16384, 121.4], [32768, 117.1], [65536, 112.0]]
-  },
-  "presets": {
-    "quant": {
-      "4bit": {},
-      "8bit": { "prefill": 0.95, "generation": 0.72 }
+  "imageTokens": 1000,
+  "cache": { "maxEntries": 32, "blockChars": 1024, "ssdRestoreGBps": 5 },
+  "models": {
+    "qwen4-35b-a3b": {
+      "upstream": { "provider": "openrouter", "model": "qwen/qwen4-35b-a3b" },
+      "upstreamRouting": { "sort": "latency" },
+      "charsPerToken": 3.6,
+      "kvBytesPerToken": 25600,
+      "thinkingHistory": "keep",
+      "measured": {
+        "source": "Qwen4-35B-A3B oQ4e (4-bit), oMLX 0.8.6rc1, M5 Max 40-core GPU 64 GB, MTP off, n-gram table in RAM, cold prompts: github.com/jundot/omlx/issues/6205. Past 64K the trend is extrapolated (no measurement on this configuration).",
+        "prefill": [[1024, 3591], [4096, 5843], [8192, 6153], [16384, 6107], [32768, 6019], [65536, 5929]],
+        "generation": [[1024, 123.3], [4096, 125.8], [8192, 122.5], [16384, 121.4], [32768, 117.1], [65536, 112.0]]
+      },
+      "presets": {
+        "quant": {
+          "4bit": {},
+          "8bit": { "prefill": 0.95, "generation": 0.72 }
+        },
+        "mtp": {
+          "on": { "prefill": 0.8, "generation": 1.15, "batchSpeedup": [[2, 1.15], [4, 1.68], [8, 2.04]] },
+          "off": { "batchSpeedup": [[2, 1.65], [4, 2.45]] }
+        },
+        "table": {
+          "ssd": { "generation": 0.9 },
+          "ram": {}
+        }
+      },
+      "defaults": { "quant": "4bit", "mtp": "on", "table": "ssd" }
     },
-    "mtp": {
-      "on": { "prefill": 0.8, "generation": 1.15, "batchSpeedup": [[2, 1.15], [4, 1.68], [8, 2.04]] },
-      "off": { "batchSpeedup": [[2, 1.65], [4, 2.45]] }
-    },
-    "table": {
-      "ssd": { "generation": 0.9 },
-      "ram": {}
+    "gemma4-31b": {
+      "upstream": { "provider": "ollama-cloud", "model": "gemma4:31b-cloud" },
+      "charsPerToken": 3.6,
+      "kvBytesPerToken": 160000,
+      "thinkingHistory": "turn",
+      "measured": {
+        "source": "gemma-4-31B-it-MLX-4bit, oMLX 0.6.4, M5 Max 40-core GPU 64 GB, TurboQuant KV 4-bit, MTP and DFlash off: omlx.ai/benchmarks/performance/6nxtdtv9 (1K), rmeiy1bw (4K, 16K). Past 16K the trend is extrapolated.",
+        "prefill": [[1024, 772.9], [4096, 737.9], [16384, 680.6]],
+        "generation": [[1024, 26.5], [4096, 25.6], [16384, 23.5]]
+      },
+      "presets": {
+        "quant": {
+          "4bit": {},
+          "8bit": { "prefill": 0.8, "generation": 0.55 }
+        },
+        "spec": {
+          "dflash": { "generation": 1.48, "batchSpeedup": [[2, 1.15], [4, 1.68], [8, 2.04]] },
+          "off": { "batchSpeedup": [[2, 1.64], [4, 2.37], [8, 2.66]] }
+        }
+      },
+      "defaults": { "quant": "4bit", "spec": "dflash" }
     }
-  },
-  "defaults": { "quant": "4bit", "mtp": "on", "table": "ssd" },
-  "cache": { "maxEntries": 32, "blockChars": 1024, "kvBytesPerToken": 25600, "ssdRestoreGBps": 5 },
-  "imageTokens": 1000
+  }
 }

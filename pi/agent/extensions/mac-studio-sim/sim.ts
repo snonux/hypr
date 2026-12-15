@@ -177,7 +177,9 @@ export function promptTokens(text: string, charsPerToken: number, imageTokens: n
 	return textChars / charsPerToken + images * imageTokens;
 }
 
-export function serializeMessage(m: Message): string {
+// withThinking = false leaves out the message's thinking blocks, as a chat
+// template does that strips thinking from earlier turns (see serializePrompt).
+export function serializeMessage(m: Message, withThinking = true): string {
 	const parts: string[] = [];
 	if (isSystem(m)) {
 		// A later system message sent in place (supportsMidConvoSystemMessages).
@@ -190,7 +192,9 @@ export function serializeMessage(m: Message): string {
 	} else if (m.role === "assistant") {
 		for (const b of m.content) {
 			if (b.type === "text") parts.push(b.text);
-			else if (b.type === "thinking") parts.push(`<think>${b.thinking}</think>`);
+			else if (b.type === "thinking") {
+				if (withThinking) parts.push(`<think>${b.thinking}</think>`);
+			}
 			else parts.push(`<call ${b.name}>${JSON.stringify(b.arguments)}</call>`);
 		}
 	} else {
@@ -200,15 +204,29 @@ export function serializeMessage(m: Message): string {
 	return `<${m.role}>\n${parts.join("\n")}\n</${m.role}>\n`;
 }
 
+// How a model's chat template renders the thinking of earlier answers:
+// "keep" renders all of it (Qwen4, preserve_thinking); "turn" keeps it only
+// within the current user turn, between tool calls, and drops it from every
+// answer before the latest user message (Gemma 4, per Google's prompt
+// formatting guide). With "turn" a new user message rewrites the prompt from
+// the previous turn's first thinking block on, so the cache misses from there.
+export type ThinkingHistory = "keep" | "turn";
+
 // The prompt as the model would receive it. pi drops errored and aborted
 // assistant messages before sending (pi-ai transform-messages), so they are
 // left out here too.
 // Takes only the messages, so tests can build one without pi-ai's normalizeContext.
-export function serializePrompt(context: Pick<TranscriptContext, "messages">, midConvoSystem = false): string {
+export function serializePrompt(
+	context: Pick<TranscriptContext, "messages">,
+	midConvoSystem = false,
+	thinking: ThinkingHistory = "keep",
+): string {
 	const messages = context.messages.filter(
 		(m) => !(m.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted")),
 	);
-	const body = (ms: Message[]) => ms.map(serializeMessage).join("");
+	const lastUser = thinking === "turn" ? messages.map((m) => m.role).lastIndexOf("user") : -1;
+	const stale = new Set<Message>(messages.slice(0, Math.max(0, lastUser)).filter((m) => m.role === "assistant"));
+	const body = (ms: Message[]) => ms.map((m) => serializeMessage(m, !stale.has(m))).join("");
 	if (!midConvoSystem) return replaySystem(messages.filter(isSystem)) + body(messages.filter((m) => !isSystem(m)));
 	// In place: the leading system message is the header, later ones stay where they are.
 	const [first, ...rest] = messages;

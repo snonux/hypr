@@ -76,3 +76,6 @@ abbr pior4 pi --provider openrouter --model qwen/qwen4-35b-a3b
 # Same model, paced to Mac Studio M5 Max speed (pi/agent/extensions/mac-studio-sim)
 abbr pi-macsim-qwen4-35b-a3b pi --model mac-studio-sim/qwen4-35b-a3b
 abbr pimac pi --model mac-studio-sim/qwen4-35b-a3b
+# Gemma 4 31B (dense) paced to the same Mac; answers from Ollama cloud (OLLAMA_API_KEY)
+abbr pi-macsim-gemma4-31b pi --model mac-studio-sim/gemma4-31b
+abbr pimacg pi --model mac-studio-sim/gemma4-31b

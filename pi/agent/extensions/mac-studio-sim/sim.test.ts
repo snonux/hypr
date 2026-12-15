@@ -23,10 +23,13 @@ import {
 	type SimParams,
 } from "./sim.ts";
 
-const cfg = JSON.parse(readFileSync(new URL("./config.json", import.meta.url), "utf8"));
+const config = JSON.parse(readFileSync(new URL("./config.json", import.meta.url), "utf8"));
+// Most tests run on Qwen4, the first model; Gemma 4 has its own tests below.
+const cfg = config.models["qwen4-35b-a3b"];
+const gemma = config.models["gemma4-31b"];
 // The measured table as is (MTP off, n-gram table in RAM, 4-bit): what the benchmark ran.
 const measured: SimParams = {
-	overheadMs: cfg.overheadMs,
+	overheadMs: config.overheadMs,
 	prefill: cfg.measured.prefill,
 	generation: cfg.measured.generation,
 	prefillFactor: 1,
@@ -89,6 +92,27 @@ test("parallel streams follow the measured batch speedup", () => {
 	near(generationRate(0, P, 2), (generationRate(0, P) * 1.15) / 2, 1e-9, "per stream = single * speedup / n");
 });
 
+test("Gemma 4 31B: measured rows, DFlash default, 32K close to an independent 64 GB run", () => {
+	const g: SimParams = {
+		overheadMs: config.overheadMs,
+		prefill: gemma.measured.prefill,
+		generation: gemma.measured.generation,
+		prefillFactor: 1,
+		generationFactor: 1,
+		batchSpeedup: gemma.presets.spec.off.batchSpeedup,
+	};
+	for (const [ctx, tps] of g.prefill) near(ttft(0, ctx, g), ctx / tps, 1e-9, `TTFT at ${ctx}`);
+	for (const [ctx, tps] of g.generation) near(generationRate(ctx, g), tps, 1e-9, `tok/s at ${ctx}`);
+	// The default (4-bit, DFlash) reproduces the DFlash run at 4K: 38.0 tok/s.
+	assert.deepEqual(gemma.defaults, { quant: "4bit", spec: "dflash" });
+	const dflash = { ...g, generationFactor: gemma.presets.spec.dflash.generation, batchSpeedup: gemma.presets.spec.dflash.batchSpeedup };
+	near(generationRate(4096, dflash), 38.0, 0.2, "DFlash at 4K");
+	// Past 16K is extrapolated. A 64 GB qat-OptiQ run lost 12% prefill and 18%
+	// generation from 16K to 32K: 680.6 * 0.88 = 598 and 23.5 * 0.82 = 19.3.
+	near(32768 / ttft(0, 32768, g), 598, 40, "avg prefill at 32K");
+	near(generationRate(32768, g), 19.3, 2.5, "generation at 32K");
+});
+
 test("benchmark tables are sorted and cleaned before use", () => {
 	assert.deepEqual(cleanTable([[8192, 6153], [1024, 3591], [4096, -1], ["x", 2], [2048]]), [[1024, 3591], [8192, 6153]]);
 	assert.deepEqual(cleanTable(undefined), []);
@@ -128,6 +152,23 @@ test("a later system message: replayed into the head, or kept in place when the 
 	const inPlace = serializePrompt(transcript(msgs), true);
 	assert.ok(inPlace.startsWith(serializePrompt(transcript(msgs.slice(0, 3)), true)));
 	assert.match(inPlace, /<system>\n\n<tool>edit/);
+});
+
+test("thinking history: kept by Qwen4, dropped at the next user message by Gemma 4", () => {
+	const think = (thinking: string, text: string): AssistantMessage => ({ ...msg(), content: [{ type: "thinking", thinking }, { type: "text", text }], stopReason: "toolUse" });
+	const result = { role: "toolResult" as const, toolCallId: "1", toolName: "bash", content: [{ type: "text" as const, text: "ok" }], isError: false, timestamp: 0 };
+	const turn1 = [user("q1"), think("plan A", "a1"), result, think("plan B", "a2")];
+	// Within the user turn (between tool calls) both keep all thinking.
+	for (const mode of ["keep", "turn"] as const) assert.match(serializePrompt(ctxOf("sys", turn1), false, mode), /plan A[\s\S]*plan B/);
+	// A new user message: "turn" drops the earlier thinking, so the prompt changes at
+	// the first thinking block (cache miss from there), "keep" stays a prefix.
+	const before = serializePrompt(ctxOf("sys", turn1), false, "turn");
+	const after = serializePrompt(ctxOf("sys", [...turn1, user("q2")]), false, "turn");
+	assert.doesNotMatch(after, /plan/);
+	assert.match(after, /a1[\s\S]*a2[\s\S]*q2/);
+	assert.equal(commonPrefixLength(before, after), before.indexOf("<think>plan A"));
+	const keep = serializePrompt(ctxOf("sys", [...turn1, user("q2")]), false, "keep");
+	assert.ok(keep.startsWith(serializePrompt(ctxOf("sys", turn1), false, "keep")));
 });
 
 test("errored and aborted assistant messages are left out, as pi drops them before sending", () => {
