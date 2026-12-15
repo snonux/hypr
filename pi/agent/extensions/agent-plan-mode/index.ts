@@ -432,6 +432,12 @@ export default function agentPlanModeExtension(pi: ExtensionAPI): void {
 		await setPlanModeEnabled(false, ctx);
 	}
 
+	// Ctrl+Alt+P: one key for both /plan and /plan-exit.
+	async function togglePlanMode(ctx: ExtensionContext): Promise<void> {
+		if (planModeEnabled) await exitPlanMode(ctx);
+		else await enterPlanMode(ctx);
+	}
+
 	async function exitExecutionMode(ctx: ExtensionContext): Promise<void> {
 		if (!executionMode) {
 			ctx.ui.notify("Focus mode is not enabled.", "info");
