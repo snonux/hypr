@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "0.79.0",
+  "lastChangelogVersion": "1.10.0",
   "defaultProvider": "mac-studio-sim",
   "defaultModel": "qwen4-35b-a3b",
   "defaultThinkingLevel": "high"

@@ -1,4 +1,4 @@
-import { complete, type Message, type TextContent, type UserMessage } from "@mariozechner/pi-ai";
+import type { Message, TextContent, UserMessage } from "@mariozechner/pi-ai";
 import {
 	convertToLlm,
 	type ExtensionAPI,
@@ -38,21 +38,19 @@ async function runBtw(question: string, ctx: ExtensionCommandContext): Promise<s
 
 	const branchMessages = getConversationMessages(ctx);
 	const llmMessages = convertToLlm(branchMessages);
-	const apiKey = await ctx.modelRegistry.getApiKey(ctx.model);
 	const userMessage: UserMessage = {
 		role: "user",
 		content: [{ type: "text", text: question }],
 		timestamp: Date.now(),
 	};
 
-	const response = await complete(
-		ctx.model,
-		{
-			systemPrompt: SYSTEM_PROMPT,
-			messages: [...llmMessages, userMessage],
-		},
-		{ apiKey },
-	);
+	// The registry resolves the provider's auth at request time and also
+	// reaches extension providers (mac-studio-sim); pi 1.x dropped
+	// modelRegistry.getApiKey().
+	const response = await ctx.modelRegistry.complete(ctx.model, {
+		systemPrompt: SYSTEM_PROMPT,
+		messages: [...llmMessages, userMessage],
+	});
 
 	if (response.stopReason === "aborted") {
 		throw new Error("Cancelled.");

@@ -492,7 +492,9 @@ class ModalEditor extends CustomEditor {
 	}
 
 	render(width: number): string[] {
-		const lines = super.render(width);
+		// Since pi 1.6 render() returns a readonly, possibly cached array, so
+		// copy it before writing the mode label into the last line.
+		const lines = [...super.render(width)];
 		if (lines.length === 0) return lines;
 
 		const pendingLabel = this.pending ? ` ${this.pending}` : "";

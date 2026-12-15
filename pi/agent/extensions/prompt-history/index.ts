@@ -30,7 +30,10 @@ function saveHistory(entries: string[]): void {
 
 export default function promptHistoryExtension(pi: ExtensionAPI): void {
 	// Capture every submitted prompt and append it to the persistent history file.
+	// Since pi 1.2 the event also fires for runs started by an extension's
+	// custom message (messageType "custom"), which carries no prompt.
 	pi.on("before_agent_start", async (event, _ctx) => {
+		if (event.messageType !== "user") return;
 		const text = event.prompt.trim();
 		if (!text) return;
 
