@@ -29,10 +29,11 @@ prefill, `(gen)` when it streamed slower than the simulated `g(d)`, or both.
 
 ## How it works
 
-The extension registers a `mac-studio-sim` provider. Its stream calls the
-real `openrouter/qwen/qwen4-35b-a3b` model (copied from `models.json`, same
-API key, compat and routing), buffers the upstream events and re-emits them on
-a simulated clock:
+The extension registers a `mac-studio-sim` provider whose model copies the
+metadata of `openrouter/qwen/qwen4-35b-a3b` from `models.json`. Its stream
+calls that real model through pi's model registry (OpenRouter's own auth and
+compat, plus `upstreamRouting` from `config.json`, lowest latency first),
+buffers the upstream events and re-emits them on a simulated clock:
 
 - the first content event waits until simulated prefill is done
 - text, thinking and tool-call argument deltas are released at `g(d)`;
@@ -76,11 +77,13 @@ aggregate speedup (MTP batches worse: 1.15x at 2 streams vs 1.65x without).
 
 Token counts: the prompt is estimated from its characters, each image as
 1000 tokens (`imageTokens`), and both chars-per-token ratios (prompt text and
-output) are recalibrated from OpenRouter's reported usage after each request.
-Qwen4 output comes out at ~4.2 chars/token.
+output) are recalibrated from OpenRouter's reported usage after each request:
+the prompt ratio from the last prompt, the output ratio from all answers so far
+(a short tool call alone would drag it down). Qwen4 output comes out at ~4.2
+chars/token.
 
-Works with pi 0.79 and 1.x (whose providers get the system prompt and tools as
-system messages in the transcript).
+Needs pi 1.x: providers get the system prompt and tools as system messages in
+the transcript, and the upstream call goes through `ctx.modelRegistry`.
 
 ## Timing model
 
@@ -175,8 +178,9 @@ node --test pi/agent/extensions/mac-studio-sim/sim.test.ts
 ```
 
 They check that the timing reproduces every measured row (in any order), the
-presets and the batch speedups; that pi 0.79 and 1.x contexts serialize the
-same, errored answers are left out and images count at a fixed size; the
+presets and the batch speedups; that the transcript's system messages make
+the header (replayed, or in place), errored answers are left out and images
+count at a fixed size; the
 shared block cache; and they run the pacer against a fake upstream on a
 virtual clock: event order, content and usage are unchanged, nothing shows
 before upstream delivers it, OpenRouter's own timing is measured and a slow

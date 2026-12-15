@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import type { AssistantMessage, AssistantMessageEvent, Context } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, Message, TranscriptContext } from "@earendil-works/pi-ai";
 import { getEventListeners } from "node:events";
 import {
 	batchSpeedup,
@@ -98,20 +98,21 @@ test("benchmark tables are sorted and cleaned before use", () => {
 
 // --- Prompt serialization -------------------------------------------------------------
 
+// pi-ai hands providers a transcript: the system prompt and tools are system messages.
 const bash = { name: "bash", description: "run", parameters: { type: "object" } as any };
-const ctxOf = (system: string, msgs: Context["messages"]): Context => ({ systemPrompt: system, messages: msgs, tools: [bash] });
+const sys = (content: string, extra: Record<string, unknown> = {}) => ({ role: "system", content, timestamp: 0, ...extra }) as Message;
+const transcript = (messages: Message[]): Pick<TranscriptContext, "messages"> => ({ messages });
+const ctxOf = (system: string, msgs: Message[]) => transcript([sys(system, { toolsAdded: [bash] }), ...msgs]);
 const user = (text: string) => ({ role: "user" as const, content: text, timestamp: 0 });
 const reply = (text: string, stopReason: AssistantMessage["stopReason"] = "stop"): AssistantMessage => ({ ...msg(), content: [{ type: "text", text }], stopReason });
-// pi-ai 0.86+ passes a transcript: the system prompt and tools as system messages.
-const sys = (content: string, extra: Record<string, unknown> = {}) => ({ role: "system", content, timestamp: 0, ...extra }) as any;
-const transcript = (messages: any[]): Context => ({ messages }) as any;
 
-test("pi 0.86+ transcript context serializes like the old systemPrompt/tools context", () => {
-	const old = serializePrompt(ctxOf("sys", [user("hello")]));
-	assert.equal(serializePrompt(transcript([sys("sys", { toolsAdded: [bash] }), user("hello")])), old);
-	assert.equal(serializePrompt(transcript([sys("sys", { toolsAdded: [bash] }), user("hello")]), true), old, "same with mid-conversation system messages");
+test("the leading system message becomes the header: prompt, sections, tools", () => {
+	const plain = serializePrompt(ctxOf("sys", [user("hello")]));
+	assert.equal(plain, `<system>\nsys\n</system>\n<tools>\n<tool>bash\nrun\n{"type":"object"}</tool>\n</tools>\n<user>\nhello\n</user>\n`);
+	assert.equal(serializePrompt(ctxOf("sys", [user("hello")]), true), plain, "same with mid-conversation system messages");
+	assert.equal(serializePrompt(transcript([user("hi")])), serializePrompt(transcript([sys(""), user("hi")])), "no system message: empty header");
 	// Text content blocks and sections, as pi-ai's getSystemMessageText renders them.
-	const blocks = serializePrompt(transcript([{ ...sys(""), content: [{ type: "text", text: "sys" }], sections: { rules: "<rules>x</rules>" } }]));
+	const blocks = serializePrompt(transcript([sys("", { content: [{ type: "text", text: "sys" }], sections: { rules: "<rules>x</rules>" } })]));
 	assert.match(blocks, /^<system>\nsys\n\n<rules>x<\/rules>\n<\/system>/);
 });
 

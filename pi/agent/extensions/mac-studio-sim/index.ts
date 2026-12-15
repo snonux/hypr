@@ -5,12 +5,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	type AssistantMessage,
-	type Context,
+	type TranscriptContext,
 	createAssistantMessageEventStream,
 	type Model,
 	parseStreamingJson,
 	type SimpleStreamOptions,
-	streamSimple,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -54,11 +53,18 @@ interface SimConfig {
 
 const config = JSON.parse(readFileSync(path.join(HERE, "config.json"), "utf8")) as SimConfig;
 
+// Weight of the configured chars/token in the output calibration, in tokens:
+// a few short answers barely move it, a few thousand tokens of output outweigh it.
+const OUTPUT_PRIOR_TOKENS = 200;
+
 const state = {
 	enabled: true,
 	choice: { ...config.defaults },
 	promptCharsPerToken: config.charsPerToken, // recalibrated from upstream usage.input
 	outputCharsPerToken: config.charsPerToken, // recalibrated from upstream usage.output
+	// Output chars and tokens of all answers so far, starting with a prior of
+	// OUTPUT_PRIOR_TOKENS at the configured ratio (see calibrate).
+	outputSample: { chars: config.charsPerToken * OUTPUT_PRIOR_TOKENS, tokens: OUTPUT_PRIOR_TOKENS },
 	last: undefined as undefined | { ctx: number; cached: number; restored: boolean; stats: PaceStats },
 	// Session totals of simulated vs upstream timing, for /macsim. Reset on session_start.
 	totals: emptyTotals(),
@@ -79,6 +85,9 @@ const configProblems = [
 
 const cache = new PromptCache(config.cache.maxEntries, config.cache.blockChars);
 let ui: ExtensionContext["ui"] | undefined;
+// pi's model registry, from the first session_start: upstream requests go through
+// it, so the upstream provider resolves its own auth, headers and request hooks.
+let registry: ExtensionContext["modelRegistry"] | undefined;
 
 function params(): SimParams {
 	let p = 1;
@@ -324,16 +333,30 @@ function throttleText(): string[] {
 
 // --- Provider --------------------------------------------------------------------
 
-function streamMacStudio(model: Model<any>, context: Context, options?: SimpleStreamOptions) {
-	const upstreamModel: Model<any> = {
-		...model,
-		id: config.upstream.model,
-		provider: config.upstream.provider,
-		api: upstreamApi,
-	};
+// The upstream model as pi resolves it, with the sim's own OpenRouter routing on
+// top (lowest latency first, so OpenRouter holds back the simulated TTFT less often).
+function upstreamModel(): Model<any> {
+	const found = registry?.find(config.upstream.provider, config.upstream.model);
+	if (!found) throw new Error(`${config.upstream.provider}/${config.upstream.model} not found in pi's model registry`);
+	if (!config.upstreamRouting) return found;
+	return { ...found, compat: mergeCompat(found.compat, { openRouterRouting: config.upstreamRouting }) };
+}
+
+// The upstream request, through pi's registry. pi resolved apiKey, headers and
+// env for mac-studio-sim; they are dropped so the upstream provider resolves its
+// own. Everything else (signal, session, reasoning, request hooks) passes through.
+function upstreamStream(context: TranscriptContext, options: SimpleStreamOptions | undefined, signal: AbortSignal | undefined) {
+	const { apiKey: _k, headers: _h, env: _e, ...rest } = (options ?? {}) as SimpleStreamOptions & { env?: unknown };
+	if (!registry) throw new Error("no model registry yet (session not started)");
+	return registry.streamSimple(upstreamModel(), context, { ...rest, signal });
+}
+
+function streamMacStudio(model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions) {
 	const session = options?.sessionId ?? "default";
-	const prompt = serializePrompt(context, (model.compat as { supportsMidConvoSystemMessages?: boolean } | undefined)?.supportsMidConvoSystemMessages);
-	if (!state.enabled) return rawStream(upstreamModel, context, options, session, prompt);
+	// The upstream API applies its model's compat when it builds the real request.
+	const upstreamCompat = registry?.find(config.upstream.provider, config.upstream.model)?.compat as { supportsMidConvoSystemMessages?: boolean } | undefined;
+	const prompt = serializePrompt(context, upstreamCompat?.supportsMidConvoSystemMessages);
+	if (!state.enabled) return rawStream(context, options, session, prompt);
 
 	const cpt = state.promptCharsPerToken;
 	const tokens = (text: string) => promptTokens(text, cpt, config.imageTokens);
@@ -347,7 +370,11 @@ function streamMacStudio(model: Model<any>, context: Context, options?: SimpleSt
 	const release = acquireLease();
 	const upstreamAbort = linkedAbort(options?.signal);
 	paceStream({
-		upstream: streamSimple(upstreamModel, context, { ...options, signal: upstreamAbort.signal }),
+		// Started on first read, so a setup failure (no registry, unknown model)
+		// becomes the pacer's error event and the lease and link are still released.
+		upstream: (async function* () {
+			yield* upstreamStream(context, options, upstreamAbort.signal);
+		})(),
 		push: (e) => out.push(e),
 		signal: options?.signal,
 		params: r.params,
@@ -374,8 +401,8 @@ function streamMacStudio(model: Model<any>, context: Context, options?: SimpleSt
 // /macsim off: upstream at raw speed, but the simulated cache is kept current.
 // On the real Mac these turns would be cached, so /macsim on should not start
 // with a cold prefill.
-function rawStream(upstreamModel: Model<any>, context: Context, options: SimpleStreamOptions | undefined, session: string, prompt: string) {
-	const raw = streamSimple(upstreamModel, context, options);
+function rawStream(context: TranscriptContext, options: SimpleStreamOptions | undefined, session: string, prompt: string) {
+	const raw = upstreamStream(context, options, options?.signal);
 	void raw.result().then((final) => remember(session, prompt + serializeMessage(final)));
 	return raw;
 }
@@ -441,9 +468,11 @@ function rememberPrefilled(stats: PaceStats, r: Request, final: AssistantMessage
 }
 
 // Chars per token from upstream's reported usage, clamped to a sane range: the
-// prompt side from input tokens, the output side (text, thinking, tool-call
-// JSON, which pace generation) from output tokens. Aborted answers are skipped:
-// their shown content is shorter than what upstream billed.
+// prompt side from this prompt's input tokens, the output side (text, thinking,
+// tool-call JSON, which pace generation) from the output tokens of all answers
+// so far. A short tool call is billed for its call syntax but shows few chars
+// (one came out at 1.25), so a single answer must not set the ratio. Aborted
+// answers are skipped: their shown content is shorter than what upstream billed.
 function calibrate(final: AssistantMessage, prompt: string, aborted: boolean): void {
 	const clamp = (x: number) => Math.min(6, Math.max(2, x));
 	const u = final.usage;
@@ -451,14 +480,16 @@ function calibrate(final: AssistantMessage, prompt: string, aborted: boolean): v
 	const { images, textChars } = countImages(prompt);
 	const textTokens = u.input + u.cacheRead + u.cacheWrite - images * config.imageTokens;
 	if (textTokens > 0) state.promptCharsPerToken = clamp(textChars / textTokens);
-	if (aborted || u.output < 20) return; // too few tokens to measure
+	if (aborted || u.output <= 0) return;
 	let chars = 0;
 	for (const b of final.content) {
 		if (b.type === "text") chars += b.text.length;
 		else if (b.type === "thinking") chars += b.thinking.length;
 		else if (b.type === "toolCall") chars += JSON.stringify(b.arguments).length;
 	}
-	if (chars > 0) state.outputCharsPerToken = clamp(chars / u.output);
+	state.outputSample.chars += chars;
+	state.outputSample.tokens += u.output;
+	state.outputCharsPerToken = clamp(state.outputSample.chars / state.outputSample.tokens);
 }
 
 // The error message pi stores when the pacer itself fails (not upstream).
@@ -476,7 +507,8 @@ function pacerError(model: Model<any>, error: unknown): AssistantMessage {
 	};
 }
 
-// Reuse the upstream model exactly as models.json defines it.
+// The sim model is listed with the upstream model's metadata from models.json
+// (context window, cost, reasoning, compat), so pi sizes and prices it the same.
 const models = JSON.parse(readFileSync(MODELS_JSON, "utf8"));
 
 type Compat = Record<string, any> | undefined;
@@ -492,7 +524,6 @@ function mergeCompat(base: Compat, override: Compat): Compat {
 }
 const upstreamProvider = models.providers?.[config.upstream.provider];
 const upstreamModelConfig = upstreamProvider?.models?.find((m: { id: string }) => m.id === config.upstream.model);
-const upstreamApi: string = upstreamModelConfig?.api ?? upstreamProvider?.api ?? "openai-completions";
 
 function describe(): string {
 	const p = params();
@@ -525,7 +556,9 @@ export default function macStudioSim(pi: ExtensionAPI): void {
 
 	pi.registerProvider(PROVIDER, {
 		name: "Mac Studio simulator",
-		// Same request settings as the upstream provider (headers, auth, key).
+		// The upstream provider's endpoint and key, so pi lists this provider as
+		// configured. Requests themselves go through pi's registry to the upstream
+		// provider (upstreamStream), which resolves its own auth.
 		baseUrl: upstreamProvider.baseUrl,
 		apiKey: upstreamProvider.apiKey,
 		headers: upstreamProvider.headers,
@@ -537,12 +570,8 @@ export default function macStudioSim(pi: ExtensionAPI): void {
 				id: config.simModelId,
 				name: `${upstreamModelConfig.name} [${config.label}]`,
 				api: PROVIDER,
-				// pi's merge, plus the sim's own OpenRouter routing (lowest latency
-				// first, so OpenRouter holds back the simulated TTFT less often).
-				compat: mergeCompat(
-					mergeCompat(upstreamProvider.compat, upstreamModelConfig.compat),
-					config.upstreamRouting ? { openRouterRouting: config.upstreamRouting } : undefined,
-				),
+				// pi's merge, so the sim model reports the upstream model's behavior.
+				compat: mergeCompat(upstreamProvider.compat, upstreamModelConfig.compat),
 			},
 		],
 		streamSimple: streamMacStudio,
@@ -550,6 +579,7 @@ export default function macStudioSim(pi: ExtensionAPI): void {
 
 	const refresh = (ctx: ExtensionContext) => {
 		ui = ctx.ui;
+		registry = ctx.modelRegistry;
 		showStatus(ctx.model?.provider === PROVIDER ? statusText() : undefined);
 	};
 	pi.on("session_start", async (_event, ctx) => {

@@ -4,11 +4,13 @@ import { createHash } from "node:crypto";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
-	Context,
 	Message,
+	SystemMessage,
 	TextContent,
 	ThinkingContent,
+	Tool,
 	ToolCall,
+	TranscriptContext,
 } from "@earendil-works/pi-ai";
 
 // Timing comes from a measured benchmark table, the way oMLX's benchmark reports
@@ -109,30 +111,17 @@ export function batchSpeedup(n: number, p: SimParams): number {
 // The text stands in for the prompt oMLX would tokenize: what matters is that
 // it changes exactly where the real prompt changes, so prefixes line up.
 //
-// Two context shapes reach a provider. pi up to 0.85 passes `systemPrompt` and
-// `tools`. pi-ai 0.86+ passes a transcript: the system prompt and tool set are
-// `role: "system"` messages (the leading one, plus later deltas that add text,
-// patch named `sections` or add and remove tools). A model whose compat sets
-// `supportsMidConvoSystemMessages` gets the later ones in place; any other model
-// gets one leading system message replayed from all of them, so a tool change
-// rewrites the start of its prompt (a cache miss on the real Mac too).
+// pi-ai hands a provider a transcript (normalizeContext): the system prompt and
+// tool set are `role: "system"` messages (the leading one, plus later deltas that
+// add text, patch named `sections` or add and remove tools). A model whose compat
+// sets `supportsMidConvoSystemMessages` gets the later ones in place; any other
+// model gets one leading system message replayed from all of them, so a tool
+// change rewrites the start of its prompt (a cache miss on the real Mac too).
 
-type Tool = { name: string; description: string; parameters: unknown };
-// pi-ai 0.86+'s SystemMessage; declared here so this file also builds against 0.79.
-interface SystemMessage {
-	role: "system";
-	content: string | { type: string; text?: string }[];
-	sections?: Record<string, string | null>;
-	toolsAdded?: Tool[];
-	toolsRemoved?: { name: string }[];
-}
-type AnyMessage = Message | SystemMessage;
-
-const isSystem = (m: AnyMessage): m is SystemMessage => m.role === "system";
+const isSystem = (m: Message): m is SystemMessage => m.role === "system";
 
 function systemText(m: SystemMessage): string {
-	const text =
-		typeof m.content === "string" ? m.content : m.content.filter((b) => b.type === "text").map((b) => b.text ?? "").join("\n");
+	const text = typeof m.content === "string" ? m.content : m.content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
 	const sections = Object.entries(m.sections ?? {}).map(([name, v]) => (v === null ? `<section ${name} removed>` : v));
 	return [text, ...sections].filter((x) => x.length > 0).join("\n\n");
 }
@@ -188,7 +177,7 @@ export function promptTokens(text: string, charsPerToken: number, imageTokens: n
 	return textChars / charsPerToken + images * imageTokens;
 }
 
-export function serializeMessage(m: AnyMessage): string {
+export function serializeMessage(m: Message): string {
 	const parts: string[] = [];
 	if (isSystem(m)) {
 		// A later system message sent in place (supportsMidConvoSystemMessages).
@@ -214,17 +203,16 @@ export function serializeMessage(m: AnyMessage): string {
 // The prompt as the model would receive it. pi drops errored and aborted
 // assistant messages before sending (pi-ai transform-messages), so they are
 // left out here too.
-export function serializePrompt(context: Context, midConvoSystem = false): string {
-	const messages = (context.messages as AnyMessage[]).filter(
+// Takes only the messages, so tests can build one without pi-ai's normalizeContext.
+export function serializePrompt(context: Pick<TranscriptContext, "messages">, midConvoSystem = false): string {
+	const messages = context.messages.filter(
 		(m) => !(m.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted")),
 	);
-	const system = messages.filter(isSystem);
-	if (system.length === 0) return header(context.systemPrompt ?? "", (context.tools ?? []) as Tool[]) + messages.map(serializeMessage).join("");
-	if (!midConvoSystem) return replaySystem(system) + messages.filter((m) => !isSystem(m)).map(serializeMessage).join("");
+	const body = (ms: Message[]) => ms.map(serializeMessage).join("");
+	if (!midConvoSystem) return replaySystem(messages.filter(isSystem)) + body(messages.filter((m) => !isSystem(m)));
 	// In place: the leading system message is the header, later ones stay where they are.
 	const [first, ...rest] = messages;
-	const head = isSystem(first) ? replaySystem([first]) : header("", []);
-	return head + (isSystem(first) ? rest : messages).map(serializeMessage).join("");
+	return first && isSystem(first) ? replaySystem([first]) + body(rest) : header("", []) + body(messages);
 }
 
 export function commonPrefixLength(a: string, b: string): number {
@@ -399,10 +387,10 @@ function emptyUsage(): AssistantMessage["usage"] {
 // pi-ai 1.x stamps `durationMs` on the final message as its stream delivers it,
 // but only when it is not set yet. Upstream's own stream has already stamped
 // OpenRouter's duration, so forward a copy without it, and pi records the
-// simulated duration. A no-op on pi 0.79, which has no durationMs.
+// simulated duration.
 function untimed(message: AssistantMessage): AssistantMessage {
-	if (!("durationMs" in message)) return message;
-	const { durationMs: _, ...rest } = message as AssistantMessage & { durationMs?: number };
+	if (message.durationMs === undefined) return message;
+	const { durationMs: _, ...rest } = message;
 	return rest;
 }
 
