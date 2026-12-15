@@ -4,14 +4,21 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import type { AssistantMessage, AssistantMessageEvent, Context } from "@earendil-works/pi-ai";
+import { getEventListeners } from "node:events";
 import {
 	batchSpeedup,
+	blockHashes,
+	cleanTable,
 	type Clock,
+	commonPrefixLength,
+	countImages,
 	generationRate,
+	linkedAbort,
 	paceStream,
 	PromptCache,
+	prefilledTokens,
 	prefillSeconds,
-	serializeMessage,
+	promptTokens,
 	serializePrompt,
 	type SimParams,
 } from "./sim.ts";
@@ -82,53 +89,122 @@ test("parallel streams follow the measured batch speedup", () => {
 	near(generationRate(0, P, 2), (generationRate(0, P) * 1.15) / 2, 1e-9, "per stream = single * speedup / n");
 });
 
+test("benchmark tables are sorted and cleaned before use", () => {
+	assert.deepEqual(cleanTable([[8192, 6153], [1024, 3591], [4096, -1], ["x", 2], [2048]]), [[1024, 3591], [8192, 6153]]);
+	assert.deepEqual(cleanTable(undefined), []);
+	const reversed = { ...measured, prefill: cleanTable([...measured.prefill].reverse()) };
+	near(ttft(0, 32768, reversed), ttft(0, 32768, measured), 1e-9, "row order does not matter");
+});
+
+// --- Prompt serialization -------------------------------------------------------------
+
+const bash = { name: "bash", description: "run", parameters: { type: "object" } as any };
+const ctxOf = (system: string, msgs: Context["messages"]): Context => ({ systemPrompt: system, messages: msgs, tools: [bash] });
+const user = (text: string) => ({ role: "user" as const, content: text, timestamp: 0 });
+const reply = (text: string, stopReason: AssistantMessage["stopReason"] = "stop"): AssistantMessage => ({ ...msg(), content: [{ type: "text", text }], stopReason });
+// pi-ai 0.86+ passes a transcript: the system prompt and tools as system messages.
+const sys = (content: string, extra: Record<string, unknown> = {}) => ({ role: "system", content, timestamp: 0, ...extra }) as any;
+const transcript = (messages: any[]): Context => ({ messages }) as any;
+
+test("pi 0.86+ transcript context serializes like the old systemPrompt/tools context", () => {
+	const old = serializePrompt(ctxOf("sys", [user("hello")]));
+	assert.equal(serializePrompt(transcript([sys("sys", { toolsAdded: [bash] }), user("hello")])), old);
+	assert.equal(serializePrompt(transcript([sys("sys", { toolsAdded: [bash] }), user("hello")]), true), old, "same with mid-conversation system messages");
+	// Text content blocks and sections, as pi-ai's getSystemMessageText renders them.
+	const blocks = serializePrompt(transcript([{ ...sys(""), content: [{ type: "text", text: "sys" }], sections: { rules: "<rules>x</rules>" } }]));
+	assert.match(blocks, /^<system>\nsys\n\n<rules>x<\/rules>\n<\/system>/);
+});
+
+test("a later system message: replayed into the head, or kept in place when the model accepts it", () => {
+	const msgs = [sys("sys", { toolsAdded: [bash] }), user("hello"), reply("hi"), sys("", { toolsAdded: [{ ...bash, name: "edit" }] }), user("next")];
+	const before = serializePrompt(transcript(msgs.slice(0, 3)));
+	// Collapsed (default): the new tool lands in the head, so the conversation
+	// after it is no longer a cached prefix (only the head up to the old tools is).
+	const collapsed = serializePrompt(transcript(msgs));
+	assert.ok(commonPrefixLength(before, collapsed) < before.indexOf("<user>"), "tool change invalidates the cached conversation");
+	assert.match(collapsed, /<tool>edit/);
+	// In place: everything before the new system message stays a prefix.
+	const inPlace = serializePrompt(transcript(msgs), true);
+	assert.ok(inPlace.startsWith(serializePrompt(transcript(msgs.slice(0, 3)), true)));
+	assert.match(inPlace, /<system>\n\n<tool>edit/);
+});
+
+test("errored and aborted assistant messages are left out, as pi drops them before sending", () => {
+	const kept = serializePrompt(ctxOf("sys", [user("q"), reply("answer")]));
+	assert.equal(serializePrompt(ctxOf("sys", [user("q"), reply("partial", "aborted")])), serializePrompt(ctxOf("sys", [user("q")])));
+	assert.equal(serializePrompt(ctxOf("sys", [user("q"), reply("oops", "error")])), serializePrompt(ctxOf("sys", [user("q")])));
+	assert.match(kept, /answer/);
+});
+
+test("images count as imageTokens each, whatever chars/token is", () => {
+	const img = { type: "image" as const, data: "A".repeat(50_000), mimeType: "image/png" };
+	const text = serializePrompt(ctxOf("sys", [{ role: "user", content: [{ type: "text", text: "look" }, img], timestamp: 0 }]));
+	assert.equal(countImages(text).images, 1);
+	const withoutImage = serializePrompt(ctxOf("sys", [{ role: "user", content: [{ type: "text", text: "look" }], timestamp: 0 }]));
+	for (const cpt of [3, 4.2]) {
+		const extra = promptTokens(text, cpt, 1000) - promptTokens(withoutImage, cpt, 1000);
+		near(extra, 1000 + 1 / cpt, 1e-9, `image at ${cpt} chars/token (plus one newline)`);
+	}
+});
+
 // --- Prompt cache ----------------------------------------------------------------------
 
-const ctxOf = (system: string, msgs: Context["messages"]): Context => ({
-	systemPrompt: system,
-	messages: msgs,
-	tools: [{ name: "bash", description: "run", parameters: { type: "object" } as any }],
-});
-const user = (text: string) => ({ role: "user" as const, content: text, timestamp: 0 });
+const B = 64; // small blocks keep the test texts short
+const textOf = (ch: string, blocks: number) => ch.repeat(blocks * B);
 
-test("cache: own latest prompt is hot; other sessions and processes share prefixes from ssd", () => {
-	const cache = new PromptCache();
-	const first = ctxOf("sys", [user("hello")]);
-	const reply = msg();
-	reply.content = [{ type: "text", text: "hi there" }];
-	const p1 = serializePrompt(first, 10);
-	assert.deepEqual(cache.lookup("s", p1), { chars: 0, hot: false }, "first request is a miss");
-	cache.remember("s", p1 + serializeMessage(reply, 10));
+test("cache: own latest prompt is an exact hot hit; others count whole blocks, from ssd", () => {
+	const cache = new PromptCache(32, B);
+	const head = textOf("h", 3); // system prompt and tools: 3 blocks
+	assert.deepEqual(cache.lookup("s", head + "question"), { chars: 0, hot: false }, "first request is a miss");
+	cache.remember("s", head + "question" + "answer");
+	const next = head + "question" + "answer" + "follow-up";
+	assert.deepEqual(cache.lookup("s", next), { chars: (head + "question" + "answer").length, hot: true }, "exact, not block-rounded");
 
-	const second = ctxOf("sys", [user("hello"), reply, user("next question")]);
-	const p2 = serializePrompt(second, 10);
-	assert.deepEqual(cache.lookup("s", p2), { chars: (p1 + serializeMessage(reply, 10)).length, hot: true });
-
-	// A subagent (other session) shares the system prompt and tools, restored from ssd.
-	const sub = serializePrompt(ctxOf("sys", [user("subagent task")]), 10);
-	const shared = cache.lookup("sub", sub);
-	assert.equal(shared.hot, false);
-	assert.ok(shared.chars > serializePrompt(ctxOf("sys", []), 10).length - 5, "header is shared");
-	// Prefixes from other pi processes count too.
-	assert.equal(cache.lookup("other", p2, [p2]).chars, p2.length);
-
-	const changed = serializePrompt(ctxOf("new system prompt", second.messages), 10);
-	assert.ok(cache.lookup("s", changed).chars < 20, "changed system prompt shares almost nothing");
+	// A subagent (other session) shares the head: whole blocks only, restored from ssd.
+	assert.deepEqual(cache.lookup("sub", head + "subagent task"), { chars: 3 * B, hot: false });
+	// Other processes' block hashes count too.
+	const other = blockHashes(textOf("x", 5), B);
+	assert.deepEqual(cache.lookup("t", textOf("x", 5) + "more", [other]), { chars: 5 * B, hot: false });
+	// Less than a block in common (a shared "<system>" tag) is no hit.
+	assert.deepEqual(cache.lookup("u", "h".repeat(B - 1) + "z".repeat(5 * B)), { chars: 0, hot: false });
 
 	cache.forceMiss();
-	assert.equal(cache.lookup("s", p2).chars, 0, "forced miss");
-	assert.equal(cache.lookup("s", p2).hot, true, "only the next request misses");
+	assert.equal(cache.lookup("s", next).chars, 0, "forced miss");
+	assert.equal(cache.lookup("s", next).hot, true, "only the next request misses");
 });
 
 test("cache: a session keeps its latest prefix, older branches stay until evicted", () => {
-	const cache = new PromptCache(2);
-	cache.remember("s", "AAAA");
-	cache.remember("s", "AAAABBBB"); // extends the first: replaces it
-	cache.remember("s", "AAAACCCC"); // a new branch: both kept
-	assert.deepEqual(cache.lookup("s", "AAAABBBBxx"), { chars: 8, hot: false }, "older branch, from ssd");
-	assert.deepEqual(cache.lookup("s", "AAAACCCCxx"), { chars: 8, hot: true });
-	cache.remember("t", "ZZZZ"); // evicts the oldest entry (max 2)
-	assert.equal(cache.lookup("s", "AAAABBBBxx").chars, 4);
+	const cache = new PromptCache(2, B);
+	const a = textOf("a", 2);
+	cache.remember("s", a);
+	cache.remember("s", a + textOf("b", 2)); // extends the first: replaces it
+	cache.remember("s", a + textOf("c", 2)); // a new branch: both kept
+	assert.deepEqual(cache.lookup("s", a + textOf("b", 2) + "x"), { chars: 4 * B, hot: false }, "older branch, from ssd");
+	assert.deepEqual(cache.lookup("s", a + textOf("c", 2) + "x"), { chars: 4 * B + 0, hot: true });
+	cache.remember("t", textOf("z", 2)); // evicts the oldest entry (max 2)
+	assert.equal(cache.lookup("s", a + textOf("b", 2) + "x").chars, 2 * B);
+});
+
+test("prefilledTokens inverts prefillSeconds for a prefill cut short", () => {
+	const t = prefillSeconds(10_000, 60_000, P);
+	near(prefilledTokens(10_000, 60_000, t / 2, P), 10_000 + 25_000, 2_000, "half the work, about half the tokens (flat Qwen4 curve)");
+	near(prefillSeconds(10_000, prefilledTokens(10_000, 60_000, t / 3, P), P), t / 3, 1e-6, "exact inverse");
+	assert.equal(prefilledTokens(10_000, 60_000, 0, P), 10_000);
+	assert.equal(prefilledTokens(10_000, 60_000, t * 2, P), 60_000);
+});
+
+test("linkedAbort forwards Esc, and close() cuts upstream and drops its listener", () => {
+	const caller = new AbortController();
+	const link = linkedAbort(caller.signal);
+	assert.equal(getEventListeners(caller.signal, "abort").length, 1);
+	link.close();
+	assert.equal(link.signal.aborted, true, "close() aborts upstream (pacing ended, e.g. pacer failure)");
+	assert.equal(getEventListeners(caller.signal, "abort").length, 0, "no listener left on the caller's signal");
+	const caller2 = new AbortController();
+	const link2 = linkedAbort(caller2.signal);
+	caller2.abort();
+	assert.equal(link2.signal.aborted, true, "Esc reaches upstream");
+	assert.equal(linkedAbort(caller2.signal).signal.aborted, true, "already aborted caller");
 });
 
 // --- Pacing with a fake upstream on a virtual clock --------------------------------------
@@ -287,8 +363,11 @@ async function run(
 	const seen = { aborted: false };
 	const got: Got[] = [];
 	if (opts.abortAt !== undefined) clock.sleep(opts.abortAt).then(() => controller.abort());
+	// Upstream gets its own signal, linked to Esc and closed when pacing ends,
+	// exactly as index.ts wires it.
+	const link = linkedAbort(controller.signal);
 	const stats = await paceStream({
-		upstream: opts.upstream ? opts.upstream(clock) : script.play(clock, controller.signal, delivered, seen),
+		upstream: opts.upstream ? opts.upstream(clock) : script.play(clock, link.signal, delivered, seen),
 		// Snapshot the partial at emit time: what the TUI would render then.
 		push: (event) => got.push({ at: clock.now(), event, snapshot: JSON.stringify("partial" in event ? event.partial.content : null) }),
 		signal: controller.signal,
@@ -299,7 +378,7 @@ async function run(
 		load: opts.load ?? (() => 1),
 		parsePartialJson: tryParse,
 		clock,
-	});
+	}).finally(() => link.close());
 	return { stats, got, delivered, seen, clock };
 }
 
@@ -426,7 +505,9 @@ test("abort during prefill cancels the timer and the upstream request", async ()
 	assert.equal(last.reason, "aborted");
 	assert.equal(got.filter((g) => g.event.type === "error" || g.event.type === "done").length, 1, "exactly one terminal event");
 	await new Promise((r) => setTimeout(r, 5));
-	assert.equal(seen.aborted, true, "upstream saw the abort");
+	assert.equal(seen.aborted, true, "upstream saw the abort (through linkedAbort)");
+	// Only about 2 s of the cold 128K prefill was done: the rest must not count as cached.
+	assert.ok(stats.prefillWorkLeft > stats.prefillWork * 0.8, `prefill work left ${stats.prefillWorkLeft.toFixed(1)} of ${stats.prefillWork.toFixed(1)} s`);
 });
 
 test("abort mid-generation keeps only the text already shown", async () => {
@@ -478,6 +559,32 @@ test("an upstream error before any content is shown at once, not after the prefi
 	assert.equal(last.event.type, "error");
 	assert.ok(last.at < 400, `error shown at ${last.at} ms`);
 	assert.ok(clock.now() < 400);
+});
+
+test("an early upstream error leaves the prefill unfinished, so pi's retry is not a cache hit", async () => {
+	const upstream = async function* (clock: Clock) {
+		const m = msg();
+		yield { type: "start", partial: m } as AssistantMessageEvent;
+		await clock.sleep(200);
+		yield { type: "error", reason: "error", error: { ...m, stopReason: "error", errorMessage: "503" } } as AssistantMessageEvent;
+	};
+	const { stats } = await run(new Script(), { promptTokens: 65536, cachedTokens: 0, upstream });
+	assert.ok(stats.prefillWorkLeft > 0.9 * stats.prefillWork, "almost all of the ~14 s prefill is left");
+	const fast = await run(buildChat(), { promptTokens: 4096, cachedTokens: 0 });
+	assert.equal(fast.stats.prefillWorkLeft, 0, "a normal request finishes its prefill");
+});
+
+test("the final message drops upstream's durationMs, so pi 1.x times the simulated stream", async () => {
+	const upstream = async function* () {
+		const m = msg();
+		yield { type: "start", partial: m } as AssistantMessageEvent;
+		yield { type: "done", reason: "stop", message: { ...m, durationMs: 1234 } } as unknown as AssistantMessageEvent;
+	};
+	const { got } = await run(new Script(), { promptTokens: 1000, cachedTokens: 0, upstream });
+	const done = got.at(-1)!.event as any;
+	assert.equal(done.type, "done");
+	assert.equal("durationMs" in done.message, false);
+	assert.deepEqual(done.message, msg(), "everything else unchanged");
 });
 
 test("parallel requests: with 2 in flight, prefill takes twice as long", async () => {

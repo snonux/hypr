@@ -39,31 +39,48 @@ a simulated clock:
   large deltas are split so they stream instead of appearing at once
 - nothing is shown before OpenRouter has delivered it
 - the final message is OpenRouter's, so content and usage are unchanged
+  (pi 1.x records the simulated duration, not OpenRouter's)
 - on Esc, the timer and the OpenRouter request stop together, and the
   stored message holds only the text that was shown (its usage and cost are
   OpenRouter's, which has usually billed the whole answer by then)
 - an OpenRouter error before any output (auth, rate limit) is shown at once,
   without waiting out the simulated prefill
 
-Prompt cache, modeled on oMLX's paged cache with its SSD tier: every prompt
-plus its response is kept (the newest 32), shared by all sessions and all pi
-processes (subagents run as separate processes; the files in
-`$XDG_RUNTIME_DIR/mac-studio-sim-cache` also outlive pi, like oMLX's SSD cache
-outlives a restart). The longest common prefix with the next prompt counts as
-cached; only the rest is prefilled. A hit on the session's own latest prompt is
-hot; any other hit (a subagent sharing the system prompt and tools, an older
-branch, after a restart) first loads its KV from SSD (`cached 9K from ssd` in
-the footer). Compaction, a changed system prompt or tool list, or `/macsim miss`
-make a request cold. Earlier turns' thinking stays in the prompt: pi sends it
-back and Qwen4's chat template keeps it by default (`preserve_thinking`).
+Prompt cache, modeled on oMLX's paged cache with its SSD tier. Each prompt
+plus its response is kept (the newest 32 in each pi process) and the longest
+prefix the next prompt shares with any of them counts as cached; only the rest
+is prefilled. A hit on the session's own latest prompt is hot and exact; any
+other hit (a subagent sharing the system prompt and tools, an older branch,
+after a restart) counts in whole 1024-character blocks, like oMLX's paged
+blocks, and first loads its KV from SSD (`cached 9K from ssd` in the footer).
+Under one block in common is no hit. Other pi processes (subagents run as
+separate processes) see each session's latest prompt through block hashes in
+`$XDG_RUNTIME_DIR/mac-studio-sim-cache`, which also outlive pi, like oMLX's
+SSD cache outlives a restart.
 
-Requests in flight are counted across processes. With N active, prefill runs
+What is cached is what the Mac would have prefilled: after Esc during prefill,
+or an OpenRouter error before any output (which pi retries), only the part the
+simulated prefill got through, so the retry pays for the rest. pi leaves
+errored and aborted answers out of the next prompt, and so does the cache.
+After compaction only the system prompt and tools stay cached; a changed
+system prompt or tool list (on pi 1.x, a tool added mid-session, unless the
+model accepts system messages mid-conversation) or `/macsim miss` makes a
+request cold. Earlier turns' thinking stays in the prompt: pi sends it back
+and Qwen4's chat template keeps it by default (`preserve_thinking`).
+
+Requests in flight are counted across processes (one file each in
+`$XDG_RUNTIME_DIR/mac-studio-sim`, touched every 5 s while it runs; one left
+behind by a crashed pi stops counting after 30 s). With N active, prefill runs
 at `p/N` and each stream generates at `g * speedup(N) / N`, with the measured
 aggregate speedup (MTP batches worse: 1.15x at 2 streams vs 1.65x without).
 
-Token counts: the prompt is estimated from its characters, and both
-chars-per-token ratios (prompt and output) are recalibrated from OpenRouter's
-reported usage after each request. Qwen4 output comes out at ~4.2 chars/token.
+Token counts: the prompt is estimated from its characters, each image as
+1000 tokens (`imageTokens`), and both chars-per-token ratios (prompt text and
+output) are recalibrated from OpenRouter's reported usage after each request.
+Qwen4 output comes out at ~4.2 chars/token.
+
+Works with pi 0.79 and 1.x (whose providers get the system prompt and tools as
+system messages in the transcript).
 
 ## Timing model
 
@@ -122,7 +139,7 @@ Close at short and medium contexts, but not exact. What it cannot reproduce:
   attention layers, ~25 KB/token), so at 4-bit even a 1M context should fit in
   64 GB with the n-gram table on SSD (~20 GB weights + ~26 GB KV); with the
   table in RAM (~32 GB weights) roughly 600K. Estimates, unmeasured. 8-bit with the table in RAM does not fit at all.
-- **Not modeled:** image encoding time, oMLX's 8-request concurrency cap,
+- **Not modeled:** image encoding time (images count as a fixed 1000 tokens), oMLX's 8-request concurrency cap,
   SSD cache eviction under memory pressure, and whether oMLX can reuse a
   partial prefix of Qwen4's hybrid (linear-attention) layers at any position.
 
@@ -157,11 +174,15 @@ retune once the real machine arrives, edit `config.json` and `/reload`.
 node --test pi/agent/extensions/mac-studio-sim/sim.test.ts
 ```
 
-They check that the timing reproduces every measured row, the presets, the
-batch speedups and the shared prompt cache, and run the pacer against a fake
-upstream on a virtual clock: event order, content and usage are
-unchanged, nothing shows before upstream delivers it, OpenRouter's own timing
-is measured and a slow first token is told apart from slow streaming, tool calls
-arrive intact, abort stops both sides and keeps upstream's usage, a broken or
-failing upstream always ends the stream with one error, and two requests in
-flight halve prefill speed.
+They check that the timing reproduces every measured row (in any order), the
+presets and the batch speedups; that pi 0.79 and 1.x contexts serialize the
+same, errored answers are left out and images count at a fixed size; the
+shared block cache; and they run the pacer against a fake upstream on a
+virtual clock: event order, content and usage are unchanged, nothing shows
+before upstream delivers it, OpenRouter's own timing is measured and a slow
+first token is told apart from slow streaming, tool calls arrive intact, abort
+reaches upstream through the same linked signal as in pi and keeps upstream's
+usage, a prefill cut short is not counted as cached, a broken or failing
+upstream always ends the stream with one error, and two requests in flight
+halve prefill speed. `index.ts` (pi wiring, files, footer) is checked by
+running pi.

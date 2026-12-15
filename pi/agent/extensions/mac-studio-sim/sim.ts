@@ -1,5 +1,6 @@
 // Pure timing, prompt-cache and pacing logic for the mac-studio-sim extension.
 // No runtime imports from pi, so `node --test` can run it directly.
+import { createHash } from "node:crypto";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
@@ -23,6 +24,18 @@ export interface SimParams {
 	prefillFactor: number; // preset multiplier on prefill speed (quant, MTP, ...)
 	generationFactor: number; // preset multiplier on generation speed
 	batchSpeedup: Point[]; // [requests in flight, aggregate generation speedup], ascending
+}
+
+// A benchmark table as pasted into config.json, made safe to interpolate:
+// rows that are not two finite positive numbers are dropped, the rest sorted
+// by context and deduplicated (the last row for a context wins).
+export function cleanTable(rows: unknown): Point[] {
+	if (!Array.isArray(rows)) return [];
+	const byX = new Map<number, number>();
+	for (const r of rows) {
+		if (Array.isArray(r) && r.length === 2 && r.every((v) => typeof v === "number" && Number.isFinite(v) && v > 0)) byX.set(r[0], r[1]);
+	}
+	return [...byX.entries()].sort((a, b) => a[0] - b[0]);
 }
 
 // Linear interpolation over ascending points. Outside the range: flat before the
@@ -93,26 +106,98 @@ export function batchSpeedup(n: number, p: SimParams): number {
 }
 
 // --- Prompt serialization (same text every time, so prefixes line up) -------
+// The text stands in for the prompt oMLX would tokenize: what matters is that
+// it changes exactly where the real prompt changes, so prefixes line up.
+//
+// Two context shapes reach a provider. pi up to 0.85 passes `systemPrompt` and
+// `tools`. pi-ai 0.86+ passes a transcript: the system prompt and tool set are
+// `role: "system"` messages (the leading one, plus later deltas that add text,
+// patch named `sections` or add and remove tools). A model whose compat sets
+// `supportsMidConvoSystemMessages` gets the later ones in place; any other model
+// gets one leading system message replayed from all of them, so a tool change
+// rewrites the start of its prompt (a cache miss on the real Mac too).
 
-export function serializeHeader(context: Context): string {
-	const tools = (context.tools ?? [])
-		.map((t) => `<tool>${t.name}\n${t.description}\n${JSON.stringify(t.parameters)}</tool>`)
-		.join("\n");
-	return `<system>\n${context.systemPrompt ?? ""}\n</system>\n<tools>\n${tools}\n</tools>\n`;
+type Tool = { name: string; description: string; parameters: unknown };
+// pi-ai 0.86+'s SystemMessage; declared here so this file also builds against 0.79.
+interface SystemMessage {
+	role: "system";
+	content: string | { type: string; text?: string }[];
+	sections?: Record<string, string | null>;
+	toolsAdded?: Tool[];
+	toolsRemoved?: { name: string }[];
+}
+type AnyMessage = Message | SystemMessage;
+
+const isSystem = (m: AnyMessage): m is SystemMessage => m.role === "system";
+
+function systemText(m: SystemMessage): string {
+	const text =
+		typeof m.content === "string" ? m.content : m.content.filter((b) => b.type === "text").map((b) => b.text ?? "").join("\n");
+	const sections = Object.entries(m.sections ?? {}).map(([name, v]) => (v === null ? `<section ${name} removed>` : v));
+	return [text, ...sections].filter((x) => x.length > 0).join("\n\n");
 }
 
-function imageText(data: string, mimeType: string, padChars: number): string {
-	const tag = `<image ${mimeType} ${data.length} ${data.slice(-32)}>`;
-	return tag + "·".repeat(Math.max(0, padChars - tag.length));
+function toolsText(tools: readonly Tool[]): string {
+	return tools.map((t) => `<tool>${t.name}\n${t.description}\n${JSON.stringify(t.parameters)}</tool>`).join("\n");
 }
 
-export function serializeMessage(m: Message, imagePadChars: number): string {
+function header(system: string, tools: readonly Tool[]): string {
+	return `<system>\n${system}\n</system>\n<tools>\n${toolsText(tools)}\n</tools>\n`;
+}
+
+// One leading system message replayed from all of them, like pi-ai's
+// getCurrentSystemMessage: content appended, sections patched by name, tools resolved.
+function replaySystem(messages: SystemMessage[]): string {
+	const content: string[] = [];
+	const sections = new Map<string, string>();
+	const tools = new Map<string, Tool>();
+	for (const m of messages) {
+		const text = systemText({ ...m, sections: undefined });
+		if (text.length > 0) content.push(text);
+		for (const [name, v] of Object.entries(m.sections ?? {})) v === null ? sections.delete(name) : sections.set(name, v);
+		for (const t of m.toolsRemoved ?? []) tools.delete(t.name);
+		for (const t of m.toolsAdded ?? []) tools.set(t.name, t);
+	}
+	return header([...content, ...sections.values()].join("\n\n"), [...tools.values()]);
+}
+
+// Images: a fixed tag per image, counted as a fixed number of tokens (imageTokens)
+// by promptTokens(), so the cached text does not change when chars/token is recalibrated.
+const IMAGE = "\u{F8FF}"; // private-use marker: never in real text
+function imageText(data: string, mimeType: string): string {
+	return `${IMAGE}image ${mimeType} ${data.length} ${data.slice(-32)}${IMAGE}`;
+}
+
+// Image tags in serialized text, and the text chars outside them.
+export function countImages(text: string): { images: number; textChars: number } {
+	let imageChars = 0;
+	let images = 0;
+	for (let i = text.indexOf(IMAGE); i >= 0; i = text.indexOf(IMAGE, i + 1)) {
+		const end = text.indexOf(IMAGE, i + 1);
+		if (end < 0) break;
+		imageChars += end - i + 1;
+		images++;
+		i = end;
+	}
+	return { images, textChars: text.length - imageChars };
+}
+
+// Tokens in serialized text: images at their fixed count, the rest at charsPerToken.
+export function promptTokens(text: string, charsPerToken: number, imageTokens: number): number {
+	const { images, textChars } = countImages(text);
+	return textChars / charsPerToken + images * imageTokens;
+}
+
+export function serializeMessage(m: AnyMessage): string {
 	const parts: string[] = [];
-	if (m.role === "user") {
+	if (isSystem(m)) {
+		// A later system message sent in place (supportsMidConvoSystemMessages).
+		parts.push(systemText(m));
+		if (m.toolsAdded?.length) parts.push(toolsText(m.toolsAdded));
+		for (const t of m.toolsRemoved ?? []) parts.push(`<tool ${t.name} removed>`);
+	} else if (m.role === "user") {
 		if (typeof m.content === "string") parts.push(m.content);
-		else
-			for (const b of m.content)
-				parts.push(b.type === "text" ? b.text : imageText(b.data, b.mimeType, imagePadChars));
+		else for (const b of m.content) parts.push(b.type === "text" ? b.text : imageText(b.data, b.mimeType));
 	} else if (m.role === "assistant") {
 		for (const b of m.content) {
 			if (b.type === "text") parts.push(b.text);
@@ -121,14 +206,25 @@ export function serializeMessage(m: Message, imagePadChars: number): string {
 		}
 	} else {
 		parts.push(`<result ${m.toolName}>`);
-		for (const b of m.content)
-			parts.push(b.type === "text" ? b.text : imageText(b.data, b.mimeType, imagePadChars));
+		for (const b of m.content) parts.push(b.type === "text" ? b.text : imageText(b.data, b.mimeType));
 	}
 	return `<${m.role}>\n${parts.join("\n")}\n</${m.role}>\n`;
 }
 
-export function serializePrompt(context: Context, imagePadChars: number): string {
-	return serializeHeader(context) + context.messages.map((m) => serializeMessage(m, imagePadChars)).join("");
+// The prompt as the model would receive it. pi drops errored and aborted
+// assistant messages before sending (pi-ai transform-messages), so they are
+// left out here too.
+export function serializePrompt(context: Context, midConvoSystem = false): string {
+	const messages = (context.messages as AnyMessage[]).filter(
+		(m) => !(m.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted")),
+	);
+	const system = messages.filter(isSystem);
+	if (system.length === 0) return header(context.systemPrompt ?? "", (context.tools ?? []) as Tool[]) + messages.map(serializeMessage).join("");
+	if (!midConvoSystem) return replaySystem(system) + messages.filter((m) => !isSystem(m)).map(serializeMessage).join("");
+	// In place: the leading system message is the header, later ones stay where they are.
+	const [first, ...rest] = messages;
+	const head = isSystem(first) ? replaySystem([first]) : header("", []);
+	return head + (isSystem(first) ? rest : messages).map(serializeMessage).join("");
 }
 
 export function commonPrefixLength(a: string, b: string): number {
@@ -138,51 +234,88 @@ export function commonPrefixLength(a: string, b: string): number {
 	return i;
 }
 
+// Chained hashes of fixed-size blocks: hash i covers the text up to the end of
+// block i, so two texts share exactly their leading equal hashes. Comparing
+// these is cheap and they are small to store, unlike the full text.
+export function blockHashes(text: string, blockChars: number): string[] {
+	const hashes: string[] = [];
+	let prev = "";
+	for (let i = blockChars; i <= text.length; i += blockChars) {
+		prev = createHash("sha1").update(prev).update(text.slice(i - blockChars, i)).digest("hex").slice(0, 16);
+		hashes.push(prev);
+	}
+	return hashes;
+}
+
+function sharedBlocks(a: readonly string[], b: readonly string[]): number {
+	const n = Math.min(a.length, b.length);
+	let i = 0;
+	while (i < n && a[i] === b[i]) i++;
+	return i;
+}
+
 // Prompt (KV) cache, modeled on oMLX's paged cache: prefixes of earlier prompts
 // (each with its response) are kept and shared by every session, like oMLX's
 // block-level prefix sharing with an SSD tier. A hit on this session's latest
-// prompt is hot (its KV is still in memory); a hit on any other prefix (another
-// session, a subagent, an older branch, or a pi restart) has to be restored.
+// prompt is hot (its KV is still in memory) and exact; a hit on any other
+// prefix (another session, a subagent, an older branch, or a pi restart) is
+// counted in whole blocks and has to be restored. Hits under one block (a
+// shared "<system>" tag) do not count.
 export interface CacheHit {
-	chars: number; // length of the longest cached prefix of the prompt
+	chars: number; // length of the cached prefix of the prompt
 	hot: boolean; // true when it is this session's latest prompt (no restore)
 }
 
 export class PromptCache {
-	private entries: { session: string; text: string }[] = []; // oldest first
+	// Oldest first. Only each session's latest entry keeps its text (for the
+	// exact hot match); the others keep block hashes only, to bound memory.
+	private entries: { session: string; hashes: string[]; text?: string }[] = [];
 	private missPending = false;
 	private readonly maxEntries: number;
+	readonly blockChars: number;
 
-	constructor(maxEntries = 32) {
+	constructor(maxEntries = 32, blockChars = 1024) {
 		this.maxEntries = maxEntries;
+		this.blockChars = blockChars;
 	}
 
 	forceMiss(): void {
 		this.missPending = true;
 	}
 
-	// `others` are prefixes cached by other processes (subagents run as separate pi processes).
-	lookup(session: string, prompt: string, others: Iterable<string> = []): CacheHit {
+	// `others` are block hashes cached by other processes (subagents run as separate pi processes).
+	lookup(session: string, prompt: string, others: Iterable<readonly string[]> = []): CacheHit {
 		if (this.missPending) {
 			this.missPending = false;
 			return { chars: 0, hot: false };
 		}
-		const latest = this.latest(session);
-		const hot = latest === undefined ? 0 : commonPrefixLength(latest, prompt);
-		let cold = 0;
-		for (const e of this.entries) if (e.text !== latest) cold = Math.max(cold, commonPrefixLength(e.text, prompt));
-		for (const text of others) cold = Math.max(cold, commonPrefixLength(text, prompt));
+		const latest = this.latestEntry(session);
+		let hot = latest?.text === undefined ? 0 : commonPrefixLength(latest.text, prompt);
+		if (hot < this.blockChars) hot = 0;
+		const mine = blockHashes(prompt, this.blockChars);
+		let blocks = 0;
+		for (const e of this.entries) if (e !== latest) blocks = Math.max(blocks, sharedBlocks(e.hashes, mine));
+		for (const hashes of others) blocks = Math.max(blocks, sharedBlocks(hashes, mine));
+		const cold = blocks * this.blockChars;
 		return cold > hot ? { chars: cold, hot: false } : { chars: hot, hot: hot > 0 };
 	}
 
-	remember(session: string, promptPlusResponse: string): void {
-		this.entries = this.entries.filter((e) => e.session !== session || !promptPlusResponse.startsWith(e.text));
-		this.entries.push({ session, text: promptPlusResponse });
+	// Returns the stored block hashes, for sharing with other processes.
+	remember(session: string, promptPlusResponse: string): string[] {
+		const hashes = blockHashes(promptPlusResponse, this.blockChars);
+		// An entry of this session that the new text extends is superseded; its
+		// other entries (older branches) stay, without their text.
+		const extended = (e: { hashes: string[]; text?: string }) =>
+			sharedBlocks(e.hashes, hashes) === e.hashes.length && (e.text === undefined || promptPlusResponse.startsWith(e.text));
+		this.entries = this.entries.filter((e) => e.session !== session || !extended(e));
+		for (const e of this.entries) if (e.session === session) e.text = undefined;
+		this.entries.push({ session, hashes, text: promptPlusResponse });
 		if (this.entries.length > this.maxEntries) this.entries.shift();
+		return hashes;
 	}
 
-	latest(session: string): string | undefined {
-		for (let i = this.entries.length - 1; i >= 0; i--) if (this.entries[i].session === session) return this.entries[i].text;
+	private latestEntry(session: string) {
+		for (let i = this.entries.length - 1; i >= 0; i--) if (this.entries[i].session === session) return this.entries[i];
 		return undefined;
 	}
 }
@@ -227,6 +360,11 @@ export interface PaceOptions {
 export interface PaceStats {
 	ttftMs: number; // request start to first content event
 	prefillMs: number; // simulated prefill incl. overhead
+	// Single-request seconds of prefill work (overhead, restore, prefill) planned
+	// and left undone: left > 0 when Esc or an early upstream error cut it short,
+	// and then only part of the prompt is in the simulated KV cache.
+	prefillWork: number;
+	prefillWorkLeft: number;
 	genTokens: number; // estimated generated tokens (text + thinking + tool args)
 	genMs: number; // first to last content event
 	upstreamLimited: boolean; // lagMs is a noticeable part of the turn
@@ -258,6 +396,49 @@ function emptyUsage(): AssistantMessage["usage"] {
 	};
 }
 
+// pi-ai 1.x stamps `durationMs` on the final message as its stream delivers it,
+// but only when it is not set yet. Upstream's own stream has already stamped
+// OpenRouter's duration, so forward a copy without it, and pi records the
+// simulated duration. A no-op on pi 0.79, which has no durationMs.
+function untimed(message: AssistantMessage): AssistantMessage {
+	if (!("durationMs" in message)) return message;
+	const { durationMs: _, ...rest } = message as AssistantMessage & { durationMs?: number };
+	return rest;
+}
+
+// Prompt tokens whose KV exists after `computeSeconds` of single-request
+// prefill compute starting at the cached depth: the inverse of prefillSeconds,
+// for a prefill cut short (Esc, early upstream error).
+export function prefilledTokens(cachedTokens: number, promptTokens: number, computeSeconds: number, p: SimParams): number {
+	if (computeSeconds <= 0) return cachedTokens;
+	if (prefillSeconds(cachedTokens, promptTokens, p) <= computeSeconds) return promptTokens;
+	let lo = cachedTokens;
+	let hi = promptTokens;
+	for (let i = 0; i < 40; i++) {
+		const mid = (lo + hi) / 2;
+		if (prefillSeconds(cachedTokens, mid, p) <= computeSeconds) lo = mid;
+		else hi = mid;
+	}
+	return lo;
+}
+
+// The upstream request's own abort signal: Esc (the caller's signal) is
+// forwarded to it, and close() cuts it when pacing ends for any reason (a
+// no-op if upstream already finished), so no upstream request outlives pacing.
+export function linkedAbort(callerSignal: AbortSignal | undefined): { signal: AbortSignal; close: () => void } {
+	const controller = new AbortController();
+	const forward = () => controller.abort();
+	if (callerSignal?.aborted) controller.abort();
+	else callerSignal?.addEventListener("abort", forward, { once: true });
+	return {
+		signal: controller.signal,
+		close: () => {
+			callerSignal?.removeEventListener("abort", forward);
+			controller.abort();
+		},
+	};
+}
+
 // Re-emits upstream events on a simulated Mac clock. Content and usage are
 // unchanged; large deltas are split into frame-sized pieces so they stream.
 export function paceStream(o: PaceOptions): Promise<PaceStats> {
@@ -275,6 +456,8 @@ class Pacer {
 	private readonly stats: PaceStats = {
 		ttftMs: 0,
 		prefillMs: 0,
+		prefillWork: 0,
+		prefillWorkLeft: 0,
 		genTokens: 0,
 		genMs: 0,
 		upstreamLimited: false,
@@ -376,6 +559,7 @@ class Pacer {
 	private async prefill(): Promise<void> {
 		const { params, cachedTokens, promptTokens } = this.o;
 		let work = params.overheadMs / 1000 + (this.o.restoreSeconds ?? 0) + prefillSeconds(cachedTokens, promptTokens, params);
+		this.stats.prefillWork = work;
 		const started = this.clock.now();
 		while (work > 0 && !this.aborted()) {
 			while (this.queue[0]?.event.type === "start") this.forwardStart(this.queue.shift()!.event);
@@ -388,6 +572,7 @@ class Pacer {
 			work -= stepMs / 1000 / n;
 		}
 		this.stats.prefillMs = this.clock.now() - started;
+		this.stats.prefillWorkLeft = Math.max(0, work);
 	}
 
 	private forwardStart(event: AssistantMessageEvent): void {
@@ -438,15 +623,18 @@ class Pacer {
 			case "toolcall_end":
 				this.endBlock(event);
 				return false;
-			case "done":
-				this.stats.final = event.message;
-				this.o.push(event);
+			case "done": {
+				const message = untimed(event.message);
+				this.stats.final = message;
+				this.o.push({ ...event, message });
 				return true;
+			}
 			case "error":
 				if (this.aborted()) this.finishAbort();
 				else {
-					this.stats.final = event.error;
-					this.o.push(event);
+					const error = untimed(event.error);
+					this.stats.final = error;
+					this.o.push({ ...event, error });
 				}
 				return true;
 		}

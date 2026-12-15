@@ -25,6 +25,6 @@
     }
   },
   "defaults": { "quant": "4bit", "mtp": "on", "table": "ssd" },
-  "cache": { "maxEntries": 32, "kvBytesPerToken": 25600, "ssdRestoreGBps": 5 },
+  "cache": { "maxEntries": 32, "blockChars": 1024, "kvBytesPerToken": 25600, "ssdRestoreGBps": 5 },
   "imageTokens": 1000
 }

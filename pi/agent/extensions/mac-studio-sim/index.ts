@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,11 +15,16 @@ import {
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	batchSpeedup,
+	cleanTable,
+	countImages,
 	generationRate,
+	linkedAbort,
 	type PaceStats,
 	paceStream,
 	PromptCache,
+	prefilledTokens,
 	prefillSeconds,
+	promptTokens,
 	serializeMessage,
 	serializePrompt,
 	type Point,
@@ -43,7 +48,7 @@ interface SimConfig {
 	measured: { source: string; prefill: Point[]; generation: Point[] };
 	presets: Record<"quant" | "mtp" | "table", Record<string, Preset>>;
 	defaults: Record<"quant" | "mtp" | "table", string>;
-	cache: { maxEntries: number; kvBytesPerToken: number; ssdRestoreGBps: number };
+	cache: { maxEntries: number; blockChars: number; kvBytesPerToken: number; ssdRestoreGBps: number };
 	imageTokens: number;
 }
 
@@ -62,7 +67,17 @@ const state = {
 function emptyTotals() {
 	return { requests: 0, limited: 0, limitedTtft: 0, limitedGen: 0, tokens: 0, simGenMs: 0, upGenMs: 0, simTtftMs: 0, upTtftMs: 0, simTotalMs: 0, upTotalMs: 0 };
 }
-const cache = new PromptCache(config.cache.maxEntries);
+// Benchmark tables as pasted into config.json may be unsorted or hold bad rows;
+// cleanTable sorts and filters them. Empty tables leave nothing to simulate.
+const measured = { prefill: cleanTable(config.measured.prefill), generation: cleanTable(config.measured.generation) };
+const configProblems = [
+	measured.prefill.length === 0 && "measured.prefill has no valid [context, tok/s] row",
+	measured.generation.length === 0 && "measured.generation has no valid [context, tok/s] row",
+	measured.prefill.length !== (config.measured.prefill?.length ?? 0) && "some measured.prefill rows were invalid and ignored",
+	measured.generation.length !== (config.measured.generation?.length ?? 0) && "some measured.generation rows were invalid and ignored",
+].filter((x): x is string => typeof x === "string");
+
+const cache = new PromptCache(config.cache.maxEntries, config.cache.blockChars);
 let ui: ExtensionContext["ui"] | undefined;
 
 function params(): SimParams {
@@ -73,12 +88,12 @@ function params(): SimParams {
 		const f = config.presets[key][state.choice[key]] ?? {};
 		p *= f.prefill ?? 1;
 		g *= f.generation ?? 1;
-		if (f.batchSpeedup) batch = f.batchSpeedup;
+		if (f.batchSpeedup) batch = cleanTable(f.batchSpeedup);
 	}
 	return {
 		overheadMs: config.overheadMs,
-		prefill: config.measured.prefill,
-		generation: config.measured.generation,
+		prefill: measured.prefill,
+		generation: measured.generation,
 		prefillFactor: p,
 		generationFactor: g,
 		batchSpeedup: batch,
@@ -91,8 +106,10 @@ function params(): SimParams {
 // vanish under a running pi (tmp cleanup), so it is (re)created per request and
 // every failure degrades to "this request runs alone" instead of failing it.
 const LEASE_DIR = path.join(process.env.XDG_RUNTIME_DIR || tmpdir(), "mac-studio-sim");
-// No request runs this long; an older lease outlived its process (or its PID was reused).
-const LEASE_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+// A held lease is touched every few seconds; one not touched for LEASE_MAX_AGE_MS
+// belongs to a process that died mid-request, even if its PID was reused since.
+const LEASE_REFRESH_MS = 5_000;
+const LEASE_MAX_AGE_MS = 30_000;
 let leaseSeq = 0;
 
 function acquireLease(): () => void {
@@ -103,7 +120,15 @@ function acquireLease(): () => void {
 	} catch {
 		return () => {};
 	}
+	const heartbeat = setInterval(() => {
+		try {
+			const now = new Date();
+			utimesSync(file, now, now);
+		} catch {}
+	}, LEASE_REFRESH_MS);
+	heartbeat.unref?.();
 	return () => {
+		clearInterval(heartbeat);
 		try {
 			unlinkSync(file);
 		} catch {}
@@ -146,33 +171,58 @@ function leaseAlive(name: string, file: string): boolean {
 // only cost cache hits, never the request.
 const CACHE_DIR = path.join(process.env.XDG_RUNTIME_DIR || tmpdir(), "mac-studio-sim-cache");
 
-function persistPrefix(session: string, text: string): void {
+// The files hold block hashes (see PromptCache), one per line: small, and
+// compared without the text. Each file is read again only when it changed.
+function persistPrefix(session: string, hashes: string[]): void {
 	const id = createHash("sha1").update(session).digest("hex").slice(0, 12);
 	try {
 		mkdirSync(CACHE_DIR, { recursive: true });
-		writeFileSync(path.join(CACHE_DIR, `${process.pid}-${id}`), text);
+		writeFileSync(path.join(CACHE_DIR, `${process.pid}-${id}`), hashes.join("\n"));
 		pruneSharedPrefixes();
 	} catch {}
 }
 
-// Prefixes cached by other pi processes, live or gone.
-function sharedPrefixes(): string[] {
-	const texts: string[] = [];
+const sharedSeen = new Map<string, { mtimeMs: number; hashes: string[] }>();
+
+// Block hashes cached by other pi processes, live or gone. A file that vanishes
+// or fails to read (pruned meanwhile) is skipped; the others still count.
+function sharedPrefixes(): string[][] {
+	let names: string[] = [];
 	try {
-		for (const name of readdirSync(CACHE_DIR)) {
-			if (name.startsWith(`${process.pid}-`)) continue; // ours are in memory
-			texts.push(readFileSync(path.join(CACHE_DIR, name), "utf8"));
-		}
+		names = readdirSync(CACHE_DIR).filter((name) => !name.startsWith(`${process.pid}-`)); // ours are in memory
 	} catch {}
-	return texts;
+	const result: string[][] = [];
+	for (const name of names) {
+		try {
+			const file = path.join(CACHE_DIR, name);
+			const mtimeMs = statSync(file).mtimeMs;
+			let seen = sharedSeen.get(name);
+			if (seen?.mtimeMs !== mtimeMs) {
+				const text = readFileSync(file, "utf8");
+				seen = { mtimeMs, hashes: text ? text.split("\n") : [] };
+				sharedSeen.set(name, seen);
+			}
+			result.push(seen.hashes);
+		} catch {}
+	}
+	for (const name of sharedSeen.keys()) if (!names.includes(name)) sharedSeen.delete(name);
+	return result;
 }
 
 // Keeps the newest cache.maxEntries files, like a bounded SSD cache.
 function pruneSharedPrefixes(): void {
-	const files = readdirSync(CACHE_DIR)
-		.map((name) => ({ file: path.join(CACHE_DIR, name), at: statSync(path.join(CACHE_DIR, name)).mtimeMs }))
-		.sort((x, y) => y.at - x.at);
-	for (const { file } of files.slice(config.cache.maxEntries)) unlinkSync(file);
+	const files: { file: string; at: number }[] = [];
+	for (const name of readdirSync(CACHE_DIR)) {
+		try {
+			files.push({ file: path.join(CACHE_DIR, name), at: statSync(path.join(CACHE_DIR, name)).mtimeMs });
+		} catch {}
+	}
+	files.sort((x, y) => y.at - x.at);
+	for (const { file } of files.slice(config.cache.maxEntries)) {
+		try {
+			unlinkSync(file);
+		} catch {}
+	}
 }
 
 // Seconds to load a cached prefix of `tokens` back from SSD: its KV bytes at
@@ -281,19 +331,17 @@ function streamMacStudio(model: Model<any>, context: Context, options?: SimpleSt
 		provider: config.upstream.provider,
 		api: upstreamApi,
 	};
-	const imagePad = Math.round(config.imageTokens * config.charsPerToken);
 	const session = options?.sessionId ?? "default";
-	const prompt = serializePrompt(context, imagePad);
-	if (!state.enabled) return rawStream(upstreamModel, context, options, session, prompt, imagePad);
+	const prompt = serializePrompt(context, (model.compat as { supportsMidConvoSystemMessages?: boolean } | undefined)?.supportsMidConvoSystemMessages);
+	if (!state.enabled) return rawStream(upstreamModel, context, options, session, prompt);
 
 	const cpt = state.promptCharsPerToken;
-	const promptTokens = prompt.length / cpt;
+	const tokens = (text: string) => promptTokens(text, cpt, config.imageTokens);
 	const hit = cache.lookup(session, prompt, sharedPrefixes());
-	const cachedTokens = Math.min(hit.chars / cpt, promptTokens);
-	const p = params();
-	const restore = hit.hot ? 0 : restoreSeconds(cachedTokens, p);
-	const prefill = p.overheadMs / 1000 + restore + prefillSeconds(cachedTokens, promptTokens, p);
-	showStatus(`${config.label} | ctx ${kTok(promptTokens)} | ${cachedText(cachedTokens, restore > 0)} | prefill ~${prefill.toFixed(1)}s`);
+	const r: Request = { session, prompt, promptTokens: tokens(prompt), cachedTokens: tokens(prompt.slice(0, hit.chars)), cachedChars: hit.chars, restore: 0, params: params() };
+	r.restore = hit.hot ? 0 : restoreSeconds(r.cachedTokens, r.params);
+	const prefill = r.params.overheadMs / 1000 + r.restore + prefillSeconds(r.cachedTokens, r.promptTokens, r.params);
+	showStatus(`${config.label} | ctx ${kTok(r.promptTokens)} | ${cachedText(r.cachedTokens, r.restore > 0)} | prefill ~${prefill.toFixed(1)}s`);
 
 	const out = createAssistantMessageEventStream();
 	const release = acquireLease();
@@ -302,16 +350,16 @@ function streamMacStudio(model: Model<any>, context: Context, options?: SimpleSt
 		upstream: streamSimple(upstreamModel, context, { ...options, signal: upstreamAbort.signal }),
 		push: (e) => out.push(e),
 		signal: options?.signal,
-		params: p,
-		promptTokens,
-		cachedTokens,
-		restoreSeconds: restore,
+		params: r.params,
+		promptTokens: r.promptTokens,
+		cachedTokens: r.cachedTokens,
+		restoreSeconds: r.restore,
 		charsPerToken: state.outputCharsPerToken,
 		load: activeRequests,
 		parsePartialJson: (json) => parseStreamingJson(json),
 	})
 		.then((stats) => {
-			recordResult(stats, { session, prompt, imagePad, promptTokens, cachedTokens, restored: restore > 0 });
+			recordResult(stats, r);
 			showStatus(statusText());
 		})
 		.catch((error) => out.push({ type: "error", reason: "error", error: pacerError(model, error) }))
@@ -326,48 +374,39 @@ function streamMacStudio(model: Model<any>, context: Context, options?: SimpleSt
 // /macsim off: upstream at raw speed, but the simulated cache is kept current.
 // On the real Mac these turns would be cached, so /macsim on should not start
 // with a cold prefill.
-function rawStream(upstreamModel: Model<any>, context: Context, options: SimpleStreamOptions | undefined, session: string, prompt: string, imagePad: number) {
+function rawStream(upstreamModel: Model<any>, context: Context, options: SimpleStreamOptions | undefined, session: string, prompt: string) {
 	const raw = streamSimple(upstreamModel, context, options);
-	void raw.result().then((final) => remember(session, prompt + serializeMessage(final, imagePad)));
+	void raw.result().then((final) => remember(session, prompt + serializeMessage(final)));
 	return raw;
 }
 
-// The upstream request's own abort signal: Esc (the caller's signal) is
-// forwarded to it, and close() cuts it when pacing ends for any reason (a
-// no-op if upstream already finished), so no OpenRouter request outlives us.
-function linkedAbort(callerSignal: AbortSignal | undefined): { signal: AbortSignal; close: () => void } {
-	const controller = new AbortController();
-	const forward = () => controller.abort();
-	if (callerSignal?.aborted) controller.abort();
-	else callerSignal?.addEventListener("abort", forward, { once: true });
-	return {
-		signal: controller.signal,
-		close: () => {
-			callerSignal?.removeEventListener("abort", forward);
-			controller.abort();
-		},
-	};
-}
-
 function remember(session: string, text: string): void {
-	cache.remember(session, text);
-	persistPrefix(session, text);
+	persistPrefix(session, cache.remember(session, text));
 }
 
-type Request = { session: string; prompt: string; imagePad: number; promptTokens: number; cachedTokens: number; restored: boolean };
+// One paced request: its prompt, what was cached, and the simulation settings used.
+type Request = {
+	session: string;
+	prompt: string;
+	promptTokens: number;
+	cachedTokens: number;
+	cachedChars: number;
+	restore: number; // seconds to load the cached prefix from SSD (0 when hot)
+	params: SimParams;
+};
 
-// After a request: remember the prompt plus response for the next cache lookup,
-// recalibrate chars/token from upstream's usage, keep the last request's numbers
-// for the footer and add it to the session totals for /macsim.
+// After a request: remember what is now in the simulated KV cache, recalibrate
+// chars/token from upstream's usage, keep the last request's numbers for the
+// footer and add it to the session totals for /macsim.
 function recordResult(stats: PaceStats, r: Request): void {
 	const final = stats.final;
 	if (final) {
-		remember(r.session, r.prompt + serializeMessage(final, r.imagePad));
-		calibrate(final, r.prompt.length, stats.aborted);
+		rememberPrefilled(stats, r, final);
+		calibrate(final, r.prompt, stats.aborted);
 		const u = final.usage;
 		const input = u.input + u.cacheRead + u.cacheWrite;
 		const ctx = input > 0 ? input + u.output : r.promptTokens + stats.genTokens;
-		state.last = { ctx, cached: r.cachedTokens, restored: r.restored, stats };
+		state.last = { ctx, cached: r.cachedTokens, restored: r.restore > 0, stats };
 	}
 	// Only completed requests count, so both sides cover the same work.
 	if (stats.aborted || stats.upstreamTotalMs === undefined || stats.upstreamTtftMs === undefined) return;
@@ -385,15 +424,33 @@ function recordResult(stats: PaceStats, r: Request): void {
 	t.upTotalMs += stats.upstreamTotalMs;
 }
 
+// A finished prefill leaves the whole prompt plus what was generated in the KV
+// cache. One cut short (Esc during prefill, or an upstream error before any
+// output, which pi then retries) leaves only the cached prefix plus the part
+// the simulated Mac got through; the retry must pay for the rest.
+function rememberPrefilled(stats: PaceStats, r: Request, final: AssistantMessage): void {
+	if (stats.prefillWorkLeft <= 0) {
+		remember(r.session, r.prompt + serializeMessage(final));
+		return;
+	}
+	const fixed = r.params.overheadMs / 1000 + r.restore; // paid before any token is prefilled
+	const done = stats.prefillWork - stats.prefillWorkLeft - fixed;
+	const tokens = prefilledTokens(r.cachedTokens, r.promptTokens, done, r.params);
+	const chars = Math.floor(Math.min(r.prompt.length, r.cachedChars + (tokens - r.cachedTokens) * state.promptCharsPerToken));
+	if (chars > r.cachedChars) remember(r.session, r.prompt.slice(0, chars));
+}
+
 // Chars per token from upstream's reported usage, clamped to a sane range: the
 // prompt side from input tokens, the output side (text, thinking, tool-call
 // JSON, which pace generation) from output tokens. Aborted answers are skipped:
 // their shown content is shorter than what upstream billed.
-function calibrate(final: AssistantMessage, promptChars: number, aborted: boolean): void {
+function calibrate(final: AssistantMessage, prompt: string, aborted: boolean): void {
 	const clamp = (x: number) => Math.min(6, Math.max(2, x));
 	const u = final.usage;
-	const input = u.input + u.cacheRead + u.cacheWrite;
-	if (input > 0) state.promptCharsPerToken = clamp(promptChars / input);
+	// Images count as imageTokens each; the ratio is for the text around them.
+	const { images, textChars } = countImages(prompt);
+	const textTokens = u.input + u.cacheRead + u.cacheWrite - images * config.imageTokens;
+	if (textTokens > 0) state.promptCharsPerToken = clamp(textChars / textTokens);
 	if (aborted || u.output < 20) return; // too few tokens to measure
 	let chars = 0;
 	for (const b of final.content) {
@@ -463,6 +520,8 @@ export default function macStudioSim(pi: ExtensionAPI): void {
 		console.warn(`mac-studio-sim: ${config.upstream.provider}/${config.upstream.model} not found in models.json`);
 		return;
 	}
+	for (const problem of configProblems) console.warn(`mac-studio-sim: config.json: ${problem}`);
+	if (measured.prefill.length === 0 || measured.generation.length === 0) return; // nothing to simulate with
 
 	pi.registerProvider(PROVIDER, {
 		name: "Mac Studio simulator",
