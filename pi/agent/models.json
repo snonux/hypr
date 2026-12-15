@@ -927,6 +927,31 @@
       "api": "openai-completions",
       "models": [
         {
+          "id": "qwen/qwen4-35b-a3b",
+          "name": "Qwen4 35B-A3B (MoE)",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "cost": {
+            "input": 0.06,
+            "output": 0.36,
+            "cacheRead": 0.003,
+            "cacheWrite": 0
+          },
+          "contextWindow": 1000000,
+          "maxTokens": 65536,
+          "compat": {
+            "thinkingFormat": "openrouter",
+            "supportsDeveloperRole": false,
+            "maxTokensField": "max_tokens",
+            "openRouterRouting": {
+              "quantizations": ["fp8"]
+            }
+          }
+        },
+        {
           "id": "qwen/qwen3.8-27b",
           "name": "Qwen3.8 27B [openrouter]",
           "reasoning": true,

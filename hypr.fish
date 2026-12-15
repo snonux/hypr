@@ -71,3 +71,8 @@ abbr pi-openrouter-qwen38-27b pi --provider openrouter --model qwen/qwen3.8-27b
 abbr pior38 pi --provider openrouter --model qwen/qwen3.8-27b
 abbr pi-openrouter-qwen36-35b pi --provider openrouter --model qwen/qwen3.6-35b-a3b
 abbr pior36moe pi --provider openrouter --model qwen/qwen3.6-35b-a3b
+abbr pi-openrouter-qwen4-35b-a3b pi --provider openrouter --model qwen/qwen4-35b-a3b
+abbr pior4 pi --provider openrouter --model qwen/qwen4-35b-a3b
+# Same model, paced to Mac Studio M5 Max speed (pi/agent/extensions/mac-studio-sim)
+abbr pi-macsim-qwen4-35b-a3b pi --model mac-studio-sim/qwen4-35b-a3b
+abbr pimac pi --model mac-studio-sim/qwen4-35b-a3b

@@ -1,0 +1,17 @@
+{
+  "label": "sim M5 Max 64GB",
+  "upstream": { "provider": "openrouter", "model": "qwen/qwen4-35b-a3b" },
+  "simModelId": "qwen4-35b-a3b",
+  "charsPerToken": 3.6,
+  "overheadMs": 150,
+  "prefill": { "P0": 4500, "K": 3.0e-5 },
+  "generation": { "G0": 140, "J": 1.4e-5 },
+  "presets": {
+    "quant": { "4bit": { "prefill": 1, "generation": 1 }, "8bit": { "prefill": 0.95, "generation": 0.72 } },
+    "mtp": { "on": { "generation": 1 }, "off": { "generation": 0.8696 } },
+    "table": { "ssd": { "generation": 1 }, "ram": { "generation": 1.1111 } }
+  },
+  "defaults": { "quant": "4bit", "mtp": "on", "table": "ssd" },
+  "concurrencyExponent": 0.65,
+  "imageTokens": 1000
+}

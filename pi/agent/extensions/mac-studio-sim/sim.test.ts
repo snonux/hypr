@@ -1,0 +1,450 @@
+// Run with: node --test pi/agent/extensions/mac-studio-sim/sim.test.ts
+// (Node 22.18+ strips TypeScript types natively.)
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import type { AssistantMessage, AssistantMessageEvent, Context } from "@earendil-works/pi-ai";
+import {
+	type Clock,
+	generationRate,
+	paceStream,
+	PromptCache,
+	prefillSeconds,
+	serializeMessage,
+	serializePrompt,
+	type SimParams,
+} from "./sim.ts";
+
+const cfg = JSON.parse(readFileSync(new URL("./config.json", import.meta.url), "utf8"));
+const P: SimParams = {
+	P0: cfg.prefill.P0,
+	K: cfg.prefill.K,
+	G0: cfg.generation.G0,
+	J: cfg.generation.J,
+	overheadMs: cfg.overheadMs,
+	concurrencyExponent: cfg.concurrencyExponent,
+};
+const ttft = (d0: number, d1: number) => P.overheadMs / 1000 + prefillSeconds(d0, d1, P);
+const near = (actual: number, expected: number, tol: number, what: string) =>
+	assert.ok(Math.abs(actual - expected) <= tol, `${what}: ${actual.toFixed(3)} not within ${tol} of ${expected}`);
+
+// --- Timing model against measured oMLX numbers ------------------------------------
+// Qwen3.5-35B-A3B 4-bit, oMLX 0.2.23, M5 Max 40-core GPU:
+// https://omlx.ai/benchmarks/w0rkpvrd. Cold TTFT = context / average PP tok/s.
+const measured = [
+	{ ctx: 8192, pp: 4018, tg: 123.5 },
+	{ ctx: 32768, pp: 3334, tg: 98.9 },
+	{ ctx: 65536, pp: 2379, tg: 70.5 },
+	{ ctx: 131072, pp: 1443, tg: 48.5 },
+];
+
+test("cold prefill within 15% of measured TTFT from 8K to 128K (64K ~29 s, 128K ~87 s)", () => {
+	for (const m of measured) {
+		const real = m.ctx / m.pp;
+		near(ttft(0, m.ctx) / real, 1, 0.15, `TTFT at ${m.ctx / 1024}K (measured ${real.toFixed(1)} s)`);
+	}
+	near(ttft(0, 64 * 1024), 29.0, 0.3, "64K");
+	near(ttft(0, 128 * 1024), 86.5, 0.5, "128K");
+});
+
+test("5K new tokens on 120K cached -> ~5.3 s (prefill at that depth is slow)", () => {
+	near(prefillSeconds(120_000, 125_000, P), 5.19, 0.05, "prefill only");
+	near(ttft(120_000, 125_000), 5.34, 0.05, "with 150 ms overhead");
+});
+
+test("generation within 8% of measured tok/s from 8K to 128K (~49 at 128K)", () => {
+	near(generationRate(0, P), 140, 0.01, "depth 0");
+	for (const m of measured) near(generationRate(m.ctx, P) / m.tg, 1, 0.08, `tok/s at ${m.ctx / 1024}K (measured ${m.tg})`);
+	near(generationRate(128 * 1024, P), 49.4, 0.5, "128K");
+});
+
+test("two streams share generation as g * N^exp / N each", () => {
+	near(generationRate(0, P, 2), (140 * 2 ** P.concurrencyExponent) / 2, 1e-9, "N=2");
+	// Measured aggregate speedup (same benchmark): 1.69 at 2x, 2.35 at 4x. One exponent
+	// is a compromise: within 10% of both (2x a bit low, 4x a bit high).
+	near(2 ** P.concurrencyExponent / 1.69, 1, 0.1, "aggregate 2x speedup");
+	near(4 ** P.concurrencyExponent / 2.35, 1, 0.1, "aggregate 4x speedup");
+});
+
+// --- Prompt cache ----------------------------------------------------------------------
+
+const ctxOf = (system: string, msgs: Context["messages"]): Context => ({
+	systemPrompt: system,
+	messages: msgs,
+	tools: [{ name: "bash", description: "run", parameters: { type: "object" } as any }],
+});
+const user = (text: string) => ({ role: "user" as const, content: text, timestamp: 0 });
+
+test("cache hit covers previous prompt plus response; system change or forced miss is cold", () => {
+	const cache = new PromptCache();
+	const first = ctxOf("sys", [user("hello")]);
+	const reply = msg();
+	reply.content = [{ type: "text", text: "hi there" }];
+	const p1 = serializePrompt(first, 10);
+	assert.equal(cache.cachedChars("s", p1), 0, "first request is a miss");
+	cache.remember("s", p1 + serializeMessage(reply, 10));
+
+	const second = ctxOf("sys", [user("hello"), reply, user("next question")]);
+	const p2 = serializePrompt(second, 10);
+	assert.equal(cache.cachedChars("s", p2), (p1 + serializeMessage(reply, 10)).length);
+	assert.equal(cache.cachedChars("other-session", p2), 0, "sessions have separate caches");
+
+	const changed = serializePrompt(ctxOf("new system prompt", second.messages), 10);
+	assert.ok(cache.cachedChars("s", changed) < 20, "changed system prompt shares almost nothing");
+
+	cache.forceMiss();
+	assert.equal(cache.cachedChars("s", p2), 0, "forced miss");
+});
+
+// --- Pacing with a fake upstream on a virtual clock --------------------------------------
+
+class FakeClock implements Clock {
+	t = 0;
+	private timers: { at: number; resolve: () => void }[] = [];
+	private scheduled = false;
+	now() {
+		return this.t;
+	}
+	sleep(ms: number, signal?: AbortSignal) {
+		return new Promise<void>((resolve) => {
+			if (ms <= 0 || signal?.aborted) return resolve();
+			const timer = { at: this.t + ms, resolve };
+			this.timers.push(timer);
+			signal?.addEventListener("abort", () => {
+				this.timers = this.timers.filter((x) => x !== timer);
+				resolve();
+			});
+			this.schedule();
+		});
+	}
+	// Advance to the earliest timer once everything runnable has run.
+	private schedule() {
+		if (this.scheduled) return;
+		this.scheduled = true;
+		setImmediate(() => {
+			this.scheduled = false;
+			this.timers.sort((a, b) => a.at - b.at);
+			const next = this.timers.shift();
+			if (!next) return;
+			this.t = Math.max(this.t, next.at);
+			next.resolve();
+			if (this.timers.length) this.schedule();
+		});
+	}
+}
+
+function msg(): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [],
+		api: "openai-completions",
+		provider: "openrouter",
+		model: "qwen/qwen4-35b-a3b",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		stopReason: "stop",
+		timestamp: 0,
+	};
+}
+
+type Step = { delay: number; make: () => AssistantMessageEvent; arrived?: string };
+
+// Builds an upstream event sequence that mutates one partial message, like pi's providers.
+class Script {
+	m = msg();
+	steps: Step[] = [];
+	start(delay = 0) {
+		this.steps.push({ delay, make: () => ({ type: "start", partial: this.m }) });
+		return this;
+	}
+	text(chunks: string[], gap: number, firstDelay = gap) {
+		const idx = this.reserve();
+		this.steps.push({ delay: firstDelay, make: () => ((this.m.content[idx] = { type: "text", text: "" }), { type: "text_start", contentIndex: idx, partial: this.m }) });
+		for (const c of chunks)
+			this.steps.push({ delay: gap, arrived: c, make: () => ((this.m.content[idx] as any).text += c, { type: "text_delta", contentIndex: idx, delta: c, partial: this.m }) });
+		this.steps.push({ delay: 0, make: () => ({ type: "text_end", contentIndex: idx, content: (this.m.content[idx] as any).text, partial: this.m }) });
+		return this;
+	}
+	thinking(chunks: string[], gap: number) {
+		const idx = this.reserve();
+		this.steps.push({ delay: gap, make: () => ((this.m.content[idx] = { type: "thinking", thinking: "", thinkingSignature: "reasoning_content" }), { type: "thinking_start", contentIndex: idx, partial: this.m }) });
+		for (const c of chunks)
+			this.steps.push({ delay: gap, arrived: c, make: () => ((this.m.content[idx] as any).thinking += c, { type: "thinking_delta", contentIndex: idx, delta: c, partial: this.m }) });
+		this.steps.push({ delay: 0, make: () => ({ type: "thinking_end", contentIndex: idx, content: (this.m.content[idx] as any).thinking, partial: this.m }) });
+		return this;
+	}
+	tool(id: string, name: string, jsonChunks: string[], gap: number) {
+		const idx = this.reserve();
+		this.steps.push({ delay: gap, make: () => ((this.m.content[idx] = { type: "toolCall", id, name, arguments: {}, partialArgs: "" } as any), { type: "toolcall_start", contentIndex: idx, partial: this.m }) });
+		for (const c of jsonChunks)
+			this.steps.push({
+				delay: gap,
+				arrived: c,
+				make: () => {
+					const b = this.m.content[idx] as any;
+					b.partialArgs += c;
+					b.arguments = tryParse(b.partialArgs);
+					return { type: "toolcall_delta", contentIndex: idx, delta: c, partial: this.m };
+				},
+			});
+		this.steps.push({
+			delay: 0,
+			make: () => {
+				const b = this.m.content[idx] as any;
+				b.arguments = JSON.parse(b.partialArgs);
+				delete b.partialArgs;
+				return { type: "toolcall_end", contentIndex: idx, toolCall: { type: "toolCall", id, name, arguments: b.arguments }, partial: this.m };
+			},
+		});
+		return this;
+	}
+	done(reason: "stop" | "toolUse" = "stop") {
+		this.steps.push({
+			delay: 0,
+			make: () => {
+				this.m.usage = { input: 1000, output: 42, cacheRead: 64000, cacheWrite: 0, totalTokens: 65042, cost: { input: 0.1, output: 0.2, cacheRead: 0.3, cacheWrite: 0, total: 0.6 } };
+				this.m.stopReason = reason;
+				return { type: "done", reason, message: this.m };
+			},
+		});
+		return this;
+	}
+	private slots = 0;
+	private reserve() {
+		return this.slots++;
+	}
+	// Plays the script on the clock; records when each delta's text was delivered.
+	async *play(clock: Clock, signal: AbortSignal | undefined, delivered: { at: number; text: string }[], seen: { aborted: boolean }) {
+		for (const s of this.steps) {
+			await clock.sleep(s.delay, signal);
+			if (signal?.aborted) {
+				seen.aborted = true;
+				yield { type: "error", reason: "aborted", error: { ...this.m, stopReason: "aborted", errorMessage: "aborted" } } as AssistantMessageEvent;
+				return;
+			}
+			const event = s.make();
+			if (s.arrived) delivered.push({ at: clock.now(), text: s.arrived });
+			yield event;
+		}
+	}
+}
+
+function tryParse(s: string): Record<string, unknown> {
+	for (let end = s.length; end > 0; end--) {
+		for (const suffix of ["", '"}', "}", '"]}', "]}"]) {
+			try {
+				return JSON.parse(s.slice(0, end) + suffix);
+			} catch {}
+		}
+	}
+	return {};
+}
+
+type Got = { at: number; event: AssistantMessageEvent; snapshot: string };
+
+// `upstream` replaces the script's playback, for upstreams that misbehave.
+async function run(
+	script: Script,
+	opts: { promptTokens: number; cachedTokens: number; load?: () => number; abortAt?: number; upstream?: (clock: Clock) => AsyncIterable<AssistantMessageEvent> },
+) {
+	const clock = new FakeClock();
+	const controller = new AbortController();
+	const delivered: { at: number; text: string }[] = [];
+	const seen = { aborted: false };
+	const got: Got[] = [];
+	if (opts.abortAt !== undefined) clock.sleep(opts.abortAt).then(() => controller.abort());
+	const stats = await paceStream({
+		upstream: opts.upstream ? opts.upstream(clock) : script.play(clock, controller.signal, delivered, seen),
+		// Snapshot the partial at emit time: what the TUI would render then.
+		push: (event) => got.push({ at: clock.now(), event, snapshot: JSON.stringify("partial" in event ? event.partial.content : null) }),
+		signal: controller.signal,
+		params: P,
+		promptTokens: opts.promptTokens,
+		cachedTokens: opts.cachedTokens,
+		charsPerToken: 3.6,
+		load: opts.load ?? (() => 1),
+		parsePartialJson: tryParse,
+		clock,
+	});
+	return { stats, got, delivered, seen, clock };
+}
+
+// Merge consecutive deltas for the same block so split deltas compare equal.
+function normalize(events: AssistantMessageEvent[]) {
+	const out: { type: string; idx?: number; delta?: string }[] = [];
+	for (const e of events) {
+		const idx = "contentIndex" in e ? e.contentIndex : undefined;
+		const prev = out[out.length - 1];
+		if (e.type.endsWith("_delta") && prev && prev.type === e.type && prev.idx === idx) prev.delta += (e as any).delta;
+		else out.push({ type: e.type, idx, delta: e.type.endsWith("_delta") ? (e as any).delta : undefined });
+	}
+	return out;
+}
+
+async function reference(build: () => Script) {
+	const events: AssistantMessageEvent[] = [];
+	for await (const e of build().play({ now: () => 0, sleep: async () => {} }, undefined, [], { aborted: false })) events.push(e);
+	return events;
+}
+
+const longText = "The quick brown fox jumps over the lazy dog. ".repeat(40); // ~1800 chars, ~500 tokens
+const buildChat = () => new Script().start(10).thinking(["Let me ", "think."], 5).text(longText.match(/.{1,40}/gs)!, 5).done();
+
+test("fast upstream: TTFT equals simulated prefill, then paced at g(d); content and usage unchanged", async () => {
+	const { stats, got, delivered } = await run(buildChat(), { promptTokens: 65536, cachedTokens: 0 });
+	const ref = await reference(buildChat);
+
+	assert.deepEqual(normalize(got.map((g) => g.event)), normalize(ref), "same event order and content");
+	const done = got.at(-1)!.event;
+	assert.equal(done.type, "done");
+	assert.deepEqual((done as any).message, (ref.at(-1) as any).message, "final message identical, usage included");
+	assert.equal(got.filter((g) => g.event.type === "start").length, 1, "exactly one start");
+
+	near(stats.ttftMs / 1000, ttft(0, 65536), 0.06, "TTFT");
+	assert.equal(stats.upstreamLimited, false);
+	assert.equal(stats.upstreamLimitedTtft || stats.upstreamLimitedGen, false);
+	const rate = stats.genTokens / (stats.genMs / 1000);
+	near(rate, generationRate(65536, P), 3, "paced tok/s at 64K depth");
+	assert.ok(stats.genTokens > 400 && stats.genTokens < 600, `generated tokens ${stats.genTokens}`);
+
+	// Upstream's own timing is measured too: first content (thinking_start) at 10 + 5 ms, then
+	// 2 thinking deltas, text_start and one delta per text chunk, 5 ms apart.
+	assert.equal(stats.upstreamTtftMs, 15);
+	near(stats.upstreamGenMs, 5 * (3 + longText.match(/.{1,40}/gs)!.length), 1, "upstream generation span");
+	assert.ok(stats.upstreamTotalMs! < 500, `upstream finished at ${stats.upstreamTotalMs} ms`);
+	near(stats.totalMs, stats.ttftMs + stats.genMs, 1, "sim turn = TTFT + generation");
+	assert.ok(stats.totalMs - stats.upstreamTotalMs! > 18_000, "simulation added the prefill and pacing delay");
+
+	// Never emit text before upstream delivered it.
+	assertNeverAhead(got, delivered);
+	// The partial never shows text that has not been emitted yet.
+	let shown = "";
+	for (const g of got) if (g.event.type === "text_delta") {
+		shown += g.event.delta;
+		assert.ok(g.snapshot.includes(JSON.stringify(shown).slice(1, -1)), "partial matches emitted text");
+		assert.ok(!g.snapshot.includes(JSON.stringify(longText).slice(1, -1)) || shown === longText, "partial does not leak future text");
+	}
+});
+
+function assertNeverAhead(got: Got[], delivered: { at: number; text: string }[]) {
+	let emitted = 0;
+	for (const g of got) {
+		if (!g.event.type.endsWith("_delta")) continue;
+		emitted += (g.event as any).delta.length;
+		const available = delivered.filter((d) => d.at <= g.at).reduce((n, d) => n + d.text.length, 0);
+		assert.ok(emitted <= available, `emitted ${emitted} chars at ${g.at} ms but upstream had delivered ${available}`);
+	}
+}
+
+test("slow upstream is passed through and flagged upstream-limited", async () => {
+	// Small cached prompt (sim TTFT ~0.35 s) but upstream needs 3 s for the first token,
+	// then delivers 4 chars every 100 ms (~11 tok/s, far below the simulated ~140).
+	const build = () => new Script().start(0).text(Array(30).fill("abcd"), 100, 3000).done();
+	const { stats, got, delivered } = await run(build(), { promptTokens: 2000, cachedTokens: 1000 });
+	assert.ok(stats.ttftMs >= 3000, `TTFT ${stats.ttftMs} waits for upstream`);
+	assert.equal(stats.upstreamLimited, true);
+	assert.equal(stats.upstreamLimitedTtft, true, "first token waited on upstream");
+	assert.equal(stats.upstreamLimitedGen, true, "streaming waited on upstream");
+	assert.equal(stats.upstreamTtftMs, 3000);
+	assert.ok(stats.totalMs - stats.upstreamTotalMs! < 100, "slow upstream: almost no delay added");
+	assertNeverAhead(got, delivered);
+	assert.deepEqual(normalize(got.map((g) => g.event)), normalize(await reference(build)));
+});
+
+test("slow first token but fast streaming is flagged as TTFT-limited only", async () => {
+	// Cached prompt (sim TTFT ~0.35 s), upstream's first token at 1.5 s, then a long
+	// answer at 5 ms per 40-char chunk, far faster than the simulated ~140 tok/s.
+	const build = () => new Script().start(0).text(longText.match(/.{1,40}/gs)!, 5, 1500).done();
+	const { stats } = await run(build(), { promptTokens: 2000, cachedTokens: 1000 });
+	assert.equal(stats.upstreamLimitedTtft, true);
+	assert.equal(stats.upstreamLimitedGen, false, "generation was paced by the simulation");
+	near(stats.ttftLagMs, 1500 - stats.prefillMs, 60, "wait before the first token");
+	assert.ok(stats.genLagMs < 50, `only the 5 ms gap after text_start waits on upstream (${stats.genLagMs} ms)`);
+	assert.ok(stats.genMs > 5 * stats.upstreamGenMs, "simulated generation slower than upstream");
+});
+
+test("tool call arguments stream in pieces and arrive intact and valid", async () => {
+	const args = { path: "src/main.go", content: "package main\n\nfunc main() {\n\tprintln(\"hi\")\n}\n".repeat(30) };
+	const json = JSON.stringify(args);
+	const build = () => new Script().start(0).text(["Writing the file."], 5).tool("call_1", "write", [json], 5).done("toolUse");
+	const { got } = await run(build(), { promptTokens: 4000, cachedTokens: 3500 });
+
+	const deltas = got.filter((g) => g.event.type === "toolcall_delta");
+	assert.ok(deltas.length > 5, `one big upstream delta is released in ${deltas.length} pieces`);
+	assert.equal(deltas.map((g) => (g.event as any).delta).join(""), json);
+	for (const g of deltas) assert.ok(!g.snapshot.includes("partialArgs"), "upstream's internal partialArgs never leaks");
+	const end = got.find((g) => g.event.type === "toolcall_end")!.event as any;
+	assert.deepEqual(end.toolCall, { type: "toolCall", id: "call_1", name: "write", arguments: args });
+	const done = got.at(-1)!.event as any;
+	assert.equal(done.reason, "toolUse");
+	assert.deepEqual(done.message.content[1], { type: "toolCall", id: "call_1", name: "write", arguments: args });
+});
+
+test("abort during prefill cancels the timer and the upstream request", async () => {
+	// Upstream is still streaming (100 ms per chunk) when Esc is pressed at 2 s.
+	const build = () => new Script().start(0).text(longText.match(/.{1,40}/gs)!, 100).done();
+	const { stats, got, seen, clock } = await run(build(), { promptTokens: 131072, cachedTokens: 0, abortAt: 2000 });
+	assert.equal(stats.aborted, true);
+	assert.ok(clock.now() < 2200, `stopped at ${clock.now()} ms, not after the 35 s prefill`);
+	const last = got.at(-1)!.event as any;
+	assert.equal(last.type, "error");
+	assert.equal(last.reason, "aborted");
+	assert.equal(got.filter((g) => g.event.type === "error" || g.event.type === "done").length, 1, "exactly one terminal event");
+	await new Promise((r) => setTimeout(r, 5));
+	assert.equal(seen.aborted, true, "upstream saw the abort");
+});
+
+test("abort mid-generation keeps only the text already shown", async () => {
+	const { got } = await run(buildChat(), { promptTokens: 1000, cachedTokens: 0, abortAt: 1500 });
+	const last = got.at(-1)!.event as any;
+	assert.equal(last.type, "error");
+	const shown = got.filter((g) => g.event.type === "text_delta").map((g) => (g.event as any).delta).join("");
+	assert.ok(shown.length > 0 && shown.length < longText.length, `shown ${shown.length} chars before abort`);
+	assert.equal(last.error.content.find((b: any) => b.type === "text").text, shown);
+	// Upstream had already finished (and billed) the answer; its usage is kept.
+	assert.equal(last.error.usage.output, 42);
+	assert.equal(last.error.usage.cost.total, 0.6);
+});
+
+test("upstream ending without done or error still ends the stream with an error", async () => {
+	// No .done(): pi would otherwise wait for the result forever.
+	const { got, stats } = await run(new Script().start(0).text(["Hello there."], 5), { promptTokens: 1000, cachedTokens: 0 });
+	const last = got.at(-1)!.event as any;
+	assert.equal(last.type, "error");
+	assert.match(last.error.errorMessage, /ended without/);
+	assert.equal(last.error.content[0].text, "Hello there.", "content shown so far is kept");
+	assert.equal(stats.final, last.error);
+});
+
+test("a throwing upstream becomes an error event, not an unhandled rejection", async () => {
+	const upstream = async function* (clock: Clock) {
+		const m = msg();
+		yield { type: "start", partial: m } as AssistantMessageEvent;
+		await clock.sleep(10);
+		throw new Error("socket hang up");
+	};
+	const { got } = await run(new Script(), { promptTokens: 1000, cachedTokens: 0, upstream });
+	const last = got.at(-1)!.event as any;
+	assert.equal(last.type, "error");
+	assert.match(last.error.errorMessage, /socket hang up/);
+	assert.equal(got.filter((g) => g.event.type === "error" || g.event.type === "done").length, 1);
+});
+
+test("an upstream error before any content is shown at once, not after the prefill", async () => {
+	const upstream = async function* (clock: Clock) {
+		const m = msg();
+		yield { type: "start", partial: m } as AssistantMessageEvent;
+		await clock.sleep(200);
+		yield { type: "error", reason: "error", error: { ...m, stopReason: "error", errorMessage: "429 rate limited" } } as AssistantMessageEvent;
+	};
+	// Cold 128K prompt: ~36 s of simulated prefill that must not delay the error.
+	const { got, clock } = await run(new Script(), { promptTokens: 131072, cachedTokens: 0, upstream });
+	const last = got.at(-1)!;
+	assert.equal(last.event.type, "error");
+	assert.ok(last.at < 400, `error shown at ${last.at} ms`);
+	assert.ok(clock.now() < 400);
+});
+
+test("parallel requests: with 2 in flight, prefill takes twice as long", async () => {
+	const { stats } = await run(buildChat(), { promptTokens: 32768, cachedTokens: 0, load: () => 2 });
+	near(stats.prefillMs / 1000, 2 * ttft(0, 32768), 0.1, "prefill with N=2");
+});
