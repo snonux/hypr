@@ -296,7 +296,7 @@ Custom extensions live in `pi/agent/extensions/` and are loaded automatically vi
 | `handoff` | Compacts and hands off context to a fresh session |
 | `fresh-subagent` | Spawns a sub-agent in a clean context for isolated tasks |
 | `reload-runtime` | `/reload-runtime` command — hot-reloads extensions without restarting Pi |
-| `nemotron-tool-repair` | Repairs malformed tool calls from Nemotron models |
+| `qwen-coder-hint` | Tells Qwen Coder models there is no `submit` tool, so they end with a final answer |
 | `agent-plan-mode` | Integrates task management into Pi sessions |
 | `page-scroll` | `PgUp` scrolls the conversation via tmux copy mode; `PgDn` scrolls back and returns to Pi |
 | `mac-studio-sim` | `mac-studio-sim/qwen4-35b-a3b` model: OpenRouter Qwen4 35B-A3B paced to Mac Studio M5 Max prefill and generation speed; `/macsim` |
@@ -347,7 +347,6 @@ Available presets (`qwen4-35b-a3b` is VM1-only and needs an H100, `qwen38-flash-
 | `qwen38-27b` | Qwen3.8 27B FP8 (default), MTP speculative decoding on | ~29 GiB weights | 262K |
 | `qwen38-flash-next` | Qwen3.8 Flash Next AWQ INT4 + FP8 PLE (VM2 default) | CPU offload required; see below | 32K |
 | `gemma4-31b` | Gemma 4 31B IT (AWQ-4bit) | ~19 GB | 32K–128K (see TOML) |
-| `nemotron-super` | Nemotron-3-Super 120B (Mamba+MoE, 12B active) | ~60–74 GB | 32K (vm1) / 131K (vm2) |
 | `qwen4-35b-a3b` | Qwen4-35B-A3B MoE (FP8, 3B active), MTP speculative decoding on; H100+ only | ~40 GB weights + 20.5 GB n-gram table in host RAM | 262K (1M native) |
 | `qwen36-27b` | Qwen3.6 27B FP8 | ~29 GiB weights | 262K |
 | `qwen25-coder-32b` | Qwen2.5-Coder-32B-Instruct (AWQ) | ~18 GB | 32K |
@@ -644,16 +643,16 @@ For lower-level ad-hoc inspection:
 
 ```bash
 # Live engine stats (throughput, KV cache, prefix cache hit rate)
-ssh ubuntu@<vm-ip> 'docker logs -f vllm_nemotron_super 2>&1 | grep "Engine 0"'
+ssh ubuntu@<vm-ip> 'docker logs -f vllm_qwen38_27b 2>&1 | grep "Engine 0"'
 
 # GPU stats (every 5 s)
 ssh ubuntu@<vm-ip> 'nvidia-smi --query-gpu=temperature.gpu,utilization.gpu,power.draw,memory.used --format=csv -l 5'
 
 # Last-minute stats (one-shot, no follow)
-ssh ubuntu@<vm-ip> 'docker logs --since 1m vllm_nemotron_super 2>&1 | grep "Engine 0"'
+ssh ubuntu@<vm-ip> 'docker logs --since 1m vllm_qwen38_27b 2>&1 | grep "Engine 0"'
 
 # Request-level monitoring
-ssh ubuntu@<vm-ip> 'docker logs -f vllm_nemotron_super 2>&1 | grep "POST"'
+ssh ubuntu@<vm-ip> 'docker logs -f vllm_qwen38_27b 2>&1 | grep "POST"'
 ```
 
 Engine metrics key fields:
@@ -666,7 +665,7 @@ Engine metrics key fields:
 | Prefix cache hit rate | % of prompt tokens served from cache |
 | Running / Waiting | Active and queued request counts |
 
-Healthy baseline (H100 SXM 80GB, Nemotron-3-Super-120B AWQ):
+Healthy baseline (H100 SXM 80GB, measured with the since-removed Nemotron-3-Super-120B AWQ):
 
 | Metric | Expected |
 |--------|----------|

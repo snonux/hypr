@@ -107,7 +107,7 @@ module HyperstackVM
         'gpu_overhead_mb' => 2000,
         'num_parallel' => 1,
         'context_length' => 32_768,
-        'pull_models' => ['qwen3-coder:30b', 'qwen38-27b', 'nemotron-3-super']
+        'pull_models' => ['qwen3-coder:30b', 'qwen38-27b']
       },
       'vllm' => {
         'install' => true,
