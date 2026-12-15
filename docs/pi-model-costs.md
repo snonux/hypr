@@ -9,13 +9,18 @@ API-reported token counts by static per-million prices shipped in its model cata
 
 ```bash
 npm view @earendil-works/pi-coding-agent version
-node -p "require('/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/package.json').version"
+pi --version
 ```
+
+On Linux `update::tools` (dotfiles) installs pi with `doas npm install -g`, whose prefix
+is `/usr`, so `pi` should resolve to `/usr/bin/pi`. If `command -v pi` points elsewhere
+(an old copy once sat in `/usr/local` and shadowed every update), remove that copy;
+`update::tools` warns about it.
 
 **Normal fix — update pi** (refreshes the whole generated catalog):
 
 ```bash
-npm install -g @earendil-works/pi-coding-agent
+doas npm install -g @earendil-works/pi-coding-agent   # or run update::tools
 ```
 
 **Verify a model's prices against OpenRouter's live table** (`pricing.prompt` /
