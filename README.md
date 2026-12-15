@@ -298,7 +298,6 @@ Custom extensions live in `pi/agent/extensions/` and are loaded automatically vi
 | `reload-runtime` | `/reload-runtime` command — hot-reloads extensions without restarting Pi |
 | `qwen-coder-hint` | Tells Qwen Coder models there is no `submit` tool, so they end with a final answer |
 | `agent-plan-mode` | Integrates task management into Pi sessions |
-| `page-scroll` | `PgUp` scrolls the conversation via tmux copy mode; `PgDn` scrolls back and returns to Pi |
 | `mac-studio-sim` | `mac-studio-sim/qwen4-35b-a3b` model: OpenRouter Qwen4 35B-A3B paced to Mac Studio M5 Max prefill and generation speed; `/macsim` |
 
 ### Web search
