@@ -296,6 +296,7 @@ Custom extensions live in `pi/agent/extensions/` and are loaded automatically vi
 | `handoff` | Compacts and hands off context to a fresh session |
 | `fresh-subagent` | Spawns a sub-agent in a clean context for isolated tasks |
 | `reload-runtime` | `/reload-runtime` command — hot-reloads extensions without restarting Pi |
+| `context-tokens` | Footer shows how much is in the context window as tokens, e.g. `9.0k/1.0M 0.9%` instead of only `0.9%/1.0M` |
 | `qwen-coder-hint` | Tells Qwen Coder models there is no `submit` tool, so they end with a final answer |
 | `agent-plan-mode` | Integrates task management into Pi sessions |
 | `mac-studio-sim` | `mac-studio-sim/qwen4-35b-a3b` model: OpenRouter Qwen4 35B-A3B paced to Mac Studio M5 Max prefill and generation speed; `/macsim` |
