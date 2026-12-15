@@ -10,26 +10,86 @@ import type {
 	ToolCall,
 } from "@earendil-works/pi-ai";
 
+// Timing comes from a measured benchmark table, the way oMLX's benchmark reports
+// it, rather than from a fitted formula: between rows it interpolates, beyond
+// the last row it extrapolates the last trend. Pasting your own oMLX benchmark
+// into config.json therefore reproduces your machine at every measured point.
+export type Point = [number, number];
+
 export interface SimParams {
-	P0: number; // prefill tok/s at depth 0
-	K: number; // prefill slowdown per token of depth
-	G0: number; // generation tok/s at depth 0
-	J: number; // generation slowdown per token of depth
-	overheadMs: number; // fixed cost per request
-	concurrencyExponent: number; // aggregate generation scales as N^exp
+	overheadMs: number; // fixed cost per request (tokenize, schedule, first step)
+	prefill: Point[]; // [context tokens, average cold prefill tok/s], ascending
+	generation: Point[]; // [context tokens, generation tok/s], ascending
+	prefillFactor: number; // preset multiplier on prefill speed (quant, MTP, ...)
+	generationFactor: number; // preset multiplier on generation speed
+	batchSpeedup: Point[]; // [requests in flight, aggregate generation speedup], ascending
 }
 
-// Seconds to prefill from depth d0 to d1, single request:
-// integral of 1/p(d) with p(d) = P0 / (1 + K*d).
+// Linear interpolation over ascending points. Outside the range: flat before the
+// first point; after the last, the last segment's slope continues when
+// `extend` is set, else flat.
+function interpolate(points: Point[], x: number, extend: boolean): number {
+	if (x <= points[0][0]) return points[0][1];
+	for (let i = 1; i < points.length; i++) {
+		const [x1, y1] = points[i];
+		if (x <= x1) {
+			const [x0, y0] = points[i - 1];
+			return y0 + ((y1 - y0) * (x - x0)) / (x1 - x0);
+		}
+	}
+	const [xa, ya] = points[points.length - 2] ?? [0, points[0][1]];
+	const [xb, yb] = points[points.length - 1];
+	const slope = extend && xb > xa ? Math.max(0, (yb - ya) / (xb - xa)) : 0;
+	return yb + slope * (x - xb);
+}
+
+// Compute seconds to cold-prefill d tokens, overhead excluded. A benchmark row
+// gives cold TTFT = ctx / avg tok/s, which includes the overhead; the curve
+// starts at (0, 0) and is kept non-decreasing. Between rows the cost per token
+// is constant. Past the last row the cost per token keeps growing with depth
+// at the rate seen over the last two segments (attention, and Qwen4's sparse
+// attention indexer, scan all earlier tokens), so W grows quadratically.
+function prefillWork(d: number, p: SimParams): number {
+	let prev = 0;
+	const points: Point[] = [[0, 0]];
+	for (const [ctx, tps] of p.prefill) {
+		prev = Math.max(prev, ctx / tps - p.overheadMs / 1000);
+		points.push([ctx, prev]);
+	}
+	const n = points.length;
+	if (d <= points[n - 1][0] || n < 3) return interpolate(points, d, true);
+	const cost = (i: number) => (points[i][1] - points[i - 1][1]) / (points[i][0] - points[i - 1][0]); // s/token
+	const mid = (i: number) => (points[i][0] + points[i - 1][0]) / 2;
+	const growth = Math.max(0, (cost(n - 1) - cost(n - 2)) / (mid(n - 1) - mid(n - 2)));
+	const [xl, wl] = points[n - 1];
+	const costAtLast = cost(n - 1) + growth * (xl - mid(n - 1));
+	const dx = d - xl;
+	return wl + costAtLast * dx + (growth * dx * dx) / 2;
+}
+
+// Seconds to prefill from depth d0 to d1 (cache hit up to d0), single request,
+// overhead excluded. Chunked prefill pays for each token at its own depth, so a
+// cached prefix saves exactly its own cold cost.
 export function prefillSeconds(d0: number, d1: number, p: SimParams): number {
 	if (d1 <= d0) return 0;
-	return (d1 - d0 + (p.K * (d1 * d1 - d0 * d0)) / 2) / p.P0;
+	return (prefillWork(d1, p) - prefillWork(d0, p)) / p.prefillFactor;
 }
 
 // Generation tok/s for one stream at depth d with n requests in flight.
+// Time per token (1/rate) is interpolated: it grows about linearly with depth.
+// n streams share the machine: each gets single * speedup(n) / n.
 export function generationRate(d: number, p: SimParams, n = 1): number {
-	const single = p.G0 / (1 + p.J * d);
-	return n <= 1 ? single : (single * n ** p.concurrencyExponent) / n;
+	const secPerToken = interpolate(p.generation.map(([ctx, tps]): Point => [ctx, 1 / tps]), d, true);
+	const single = p.generationFactor / secPerToken;
+	return n <= 1 ? single : (single * batchSpeedup(n, p)) / n;
+}
+
+// Aggregate generation speedup with n requests in flight, interpolated in
+// log-log space (speedup ~ n^k between rows); past the last row the last k holds.
+export function batchSpeedup(n: number, p: SimParams): number {
+	const points: Point[] = [[1, 1], ...p.batchSpeedup.filter(([k]) => k > 1)].map(([k, v]): Point => [Math.log(k), Math.log(v)]);
+	if (points.length < 2) return 1;
+	return Math.exp(interpolate(points, Math.log(n), true));
 }
 
 // --- Prompt serialization (same text every time, so prefixes line up) -------
@@ -78,27 +138,52 @@ export function commonPrefixLength(a: string, b: string): number {
 	return i;
 }
 
-// Per-session KV cache: the previous prompt plus the previous response.
+// Prompt (KV) cache, modeled on oMLX's paged cache: prefixes of earlier prompts
+// (each with its response) are kept and shared by every session, like oMLX's
+// block-level prefix sharing with an SSD tier. A hit on this session's latest
+// prompt is hot (its KV is still in memory); a hit on any other prefix (another
+// session, a subagent, an older branch, or a pi restart) has to be restored.
+export interface CacheHit {
+	chars: number; // length of the longest cached prefix of the prompt
+	hot: boolean; // true when it is this session's latest prompt (no restore)
+}
+
 export class PromptCache {
-	private bySession = new Map<string, string>();
+	private entries: { session: string; text: string }[] = []; // oldest first
 	private missPending = false;
+	private readonly maxEntries: number;
+
+	constructor(maxEntries = 32) {
+		this.maxEntries = maxEntries;
+	}
 
 	forceMiss(): void {
 		this.missPending = true;
 	}
 
-	cachedChars(session: string, prompt: string): number {
+	// `others` are prefixes cached by other processes (subagents run as separate pi processes).
+	lookup(session: string, prompt: string, others: Iterable<string> = []): CacheHit {
 		if (this.missPending) {
 			this.missPending = false;
-			this.bySession.delete(session);
-			return 0;
+			return { chars: 0, hot: false };
 		}
-		const prev = this.bySession.get(session);
-		return prev ? commonPrefixLength(prev, prompt) : 0;
+		const latest = this.latest(session);
+		const hot = latest === undefined ? 0 : commonPrefixLength(latest, prompt);
+		let cold = 0;
+		for (const e of this.entries) if (e.text !== latest) cold = Math.max(cold, commonPrefixLength(e.text, prompt));
+		for (const text of others) cold = Math.max(cold, commonPrefixLength(text, prompt));
+		return cold > hot ? { chars: cold, hot: false } : { chars: hot, hot: hot > 0 };
 	}
 
 	remember(session: string, promptPlusResponse: string): void {
-		this.bySession.set(session, promptPlusResponse);
+		this.entries = this.entries.filter((e) => e.session !== session || !promptPlusResponse.startsWith(e.text));
+		this.entries.push({ session, text: promptPlusResponse });
+		if (this.entries.length > this.maxEntries) this.entries.shift();
+	}
+
+	latest(session: string): string | undefined {
+		for (let i = this.entries.length - 1; i >= 0; i--) if (this.entries[i].session === session) return this.entries[i].text;
+		return undefined;
 	}
 }
 
@@ -131,6 +216,7 @@ export interface PaceOptions {
 	params: SimParams;
 	promptTokens: number; // d1
 	cachedTokens: number; // d0
+	restoreSeconds?: number; // loading the cached prefix back from SSD, before prefill
 	charsPerToken: number;
 	load: () => number; // requests in flight on the simulated machine, including this one
 	parsePartialJson: (json: string) => Record<string, any>;
@@ -288,7 +374,8 @@ class Pacer {
 	// Simulated prefill, in single-request seconds of work shared with the other
 	// requests in flight. `start` carries no content, so it is forwarded at once.
 	private async prefill(): Promise<void> {
-		let work = this.o.params.overheadMs / 1000 + prefillSeconds(this.o.cachedTokens, this.o.promptTokens, this.o.params);
+		const { params, cachedTokens, promptTokens } = this.o;
+		let work = params.overheadMs / 1000 + (this.o.restoreSeconds ?? 0) + prefillSeconds(cachedTokens, promptTokens, params);
 		const started = this.clock.now();
 		while (work > 0 && !this.aborted()) {
 			while (this.queue[0]?.event.type === "start") this.forwardStart(this.queue.shift()!.event);

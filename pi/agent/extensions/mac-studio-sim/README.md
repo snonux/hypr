@@ -13,11 +13,11 @@ The footer shows what the simulated Mac did on the last request, next to
 what OpenRouter actually delivered:
 
 ```text
-sim M5 Max 64GB | ctx 10K | cached 0 | TTFT 2.5s | 123 tok/s (upstream 256) | +3.9s vs upstream
+sim M5 Max 64GB | ctx 9K | cached 0 | TTFT 2.1s | 107 tok/s (upstream 137) | +1.1s vs upstream
 ```
 
-`123 tok/s (upstream 256)` is the simulated generation speed and the speed
-OpenRouter streamed the same tokens at; `+3.9s vs upstream` is how much longer
+`107 tok/s (upstream 137)` is the simulated generation speed and the speed
+OpenRouter streamed the same tokens at; `+1.1s vs upstream` is how much longer
 the turn took than OpenRouter needed. While a request is in prefill the footer
 shows `prefill ~1.9s` instead.
 
@@ -45,54 +45,86 @@ a simulated clock:
 - an OpenRouter error before any output (auth, rate limit) is shown at once,
   without waiting out the simulated prefill
 
-Prompt cache: per session, the previous prompt plus its response is kept.
-The longest common prefix with the next prompt counts as cached; only the rest
-is prefilled. Compaction, a changed system prompt or tool list, or
-`/macsim miss` make the next request cold. Subagents (separate `pi` processes)
-have their own cache but share the machine: requests in flight are counted
-across processes, and with N active, prefill runs at `p/N` and each stream
-generates at `g * N^0.65 / N` (measured: 1.69x aggregate at 2 streams,
-2.35x at 4).
+Prompt cache, modeled on oMLX's paged cache with its SSD tier: every prompt
+plus its response is kept (the newest 32), shared by all sessions and all pi
+processes (subagents run as separate processes; the files in
+`$XDG_RUNTIME_DIR/mac-studio-sim-cache` also outlive pi, like oMLX's SSD cache
+outlives a restart). The longest common prefix with the next prompt counts as
+cached; only the rest is prefilled. A hit on the session's own latest prompt is
+hot; any other hit (a subagent sharing the system prompt and tools, an older
+branch, after a restart) first loads its KV from SSD (`cached 9K from ssd` in
+the footer). Compaction, a changed system prompt or tool list, or `/macsim miss`
+make a request cold. Earlier turns' thinking stays in the prompt: pi sends it
+back and Qwen4's chat template keeps it by default (`preserve_thinking`).
 
-Token counts: the prompt is estimated from its characters, with the
-chars-per-token ratio recalibrated from OpenRouter's reported usage after
-each request; generated tokens use `charsPerToken` (3.6).
+Requests in flight are counted across processes. With N active, prefill runs
+at `p/N` and each stream generates at `g * speedup(N) / N`, with the measured
+aggregate speedup (MTP batches worse: 1.15x at 2 streams vs 1.65x without).
+
+Token counts: the prompt is estimated from its characters, and both
+chars-per-token ratios (prompt and output) are recalibrated from OpenRouter's
+reported usage after each request. Qwen4 output comes out at ~4.2 chars/token.
 
 ## Timing model
 
-With `d` = tokens in context:
+Timing comes from a measured benchmark table in `config.json`, as oMLX's
+benchmark reports it: per context length, the average cold prefill tok/s and
+the generation tok/s. Between rows it interpolates (cost per prompt token
+constant between rows, time per generated token linear in depth), so every
+measured point is reproduced exactly. Past the last row both keep their trend.
+A cached prefix saves exactly its own cold prefill; the 150 ms overhead is
+paid by every request.
 
-```text
-prefill     p(d) = P0 / (1 + K*d)    P0 = 4500 tok/s, K = 3.0e-5
-            t(d0 -> d1) = ((d1 - d0) + K*(d1^2 - d0^2)/2) / P0
-generation  g(d) = G0 / (1 + J*d)    G0 = 140 tok/s, J = 1.4e-5
-overhead    150 ms per request
-```
+The table is Qwen4-35B-A3B at 4-bit (oQ4e) on an M5 Max with the 40-core GPU
+and 64 GB, oMLX 0.8.6rc1, MTP off, n-gram table in RAM
+(https://github.com/jundot/omlx/issues/6205), the closest match found for this
+machine. Presets multiply it:
 
-The constants are fitted to a measured oMLX run of Qwen3.5-35B-A3B 4-bit on an
-M5 Max with a 40-core GPU and 128 GB (oMLX 0.2.23,
-https://omlx.ai/benchmarks/w0rkpvrd); there is no Qwen4 or 64 GB run yet.
+| preset | prefill | generation | basis |
+|--------|---------|------------|-------|
+| `mtp on` (default) | x0.8 | x1.15 | prefill: an independent 64 GB run with MTP measured 4,709-4,892 tok/s at 35K, vs ~6,000 without; generation: +15-29% reported for MTP on similar models (estimate) |
+| `table ssd` (default) | x1 | x0.9 | your estimate, unmeasured |
+| `8bit` | x0.95 | x0.72 | measured on Qwen3.5-35B-A3B; no Qwen4 8-bit run found |
 
-| context | cold TTFT measured | model | tok/s measured | model |
-|---------|--------------------|-------|----------------|-------|
-| 8K      | 2.0 s              | 2.2 s | 124            | 126   |
-| 32K     | 9.8 s              | 11.0 s| 99             | 96    |
-| 64K     | 27.5 s             | 29.0 s| 71             | 73    |
-| 128K    | 90.8 s             | 86.5 s| 49             | 49    |
+With the defaults:
 
-5K new tokens on 120K cached take ~5.3 s. Limits:
+| context | cold TTFT | +5K tokens on a cached prefix | generation |
+|---------|-----------|-------------------------------|------------|
+| 16K     | 3.3 s     | 1.2 s                         | 126 tok/s  |
+| 64K     | 13.8 s    | 1.2 s                         | 116 tok/s  |
+| 128K    | 28.2 s    | 1.3 s                         | 107 tok/s  |
+| 256K    | 58.9 s    | 1.4 s                         | 92 tok/s   |
 
-- Past 128K the model is too fast: at ~195K it gives ~177 s TTFT and ~37 tok/s
-  where the benchmark measured ~226 s and 25 tok/s.
-- A 32-core M5 Max would be roughly 0.8x (extrapolated).
-- The `mtp` and `table` presets are unverified guesses; G0 = 140 already
-  matches the measured speed without them.
-- The cache keeps one prefix per session. oMLX keeps many prefixes, shared
-  across sessions, with an SSD tier, so subagents and returning to an older
-  branch are colder here than on the Mac, while an SSD reload (a few seconds
-  at 128K) costs nothing here.
-- Memory: at 4-bit the weights take ~19 GB and each 1K tokens of context
-  ~85 MB, so one 256K context fits in 64 GB but four 128K streams do not.
+When your Mac arrives, run oMLX's benchmark with your real settings and paste
+its rows into `measured` (set the matching presets to x1): the simulation then
+reproduces your machine at every measured context length.
+
+## How close is this to the real Mac?
+
+Close at short and medium contexts, but not exact. What it cannot reproduce:
+
+- **OpenRouter is the floor.** Nothing is shown before OpenRouter sends it. On
+  cached follow-up turns the Mac would answer in ~0.2 s, OpenRouter takes
+  ~0.5-1 s, so short agent turns feel up to ~0.5 s slower than the Mac (the
+  footer says `upstream-limited (TTFT)`). The sim model routes to the
+  lowest-latency OpenRouter provider to keep this small.
+- **Answers are OpenRouter's FP8 model, not your local 4-bit quant.** Quality,
+  wording, answer length and tool-call reliability can differ somewhat; MTP
+  acceptance (and so its speedup) also depends on the content.
+- **Past 64K is extrapolated.** No run of this configuration goes further. A
+  32-core, 36 GB M5 Max run slowed down far more past 64K (1,870 tok/s prefill
+  at 128K), likely from memory pressure; 64 GB should not hit that, unmeasured.
+- **The MTP and n-gram-table factors are estimates**, and so is the 8-bit preset.
+- **The benchmark is a single community run** (its upload was rejected by
+  oMLX's plausibility check as unusually fast; the independent 35K figure
+  agrees within ~20%).
+- **Memory limits are not simulated.** Qwen4's KV cache is small (10 sparse
+  attention layers, ~25 KB/token), so at 4-bit even a 1M context should fit in
+  64 GB with the n-gram table on SSD (~20 GB weights + ~26 GB KV); with the
+  table in RAM (~32 GB weights) roughly 600K. Estimates, unmeasured. 8-bit with the table in RAM does not fit at all.
+- **Not modeled:** image encoding time, oMLX's 8-request concurrency cap,
+  SSD cache eviction under memory pressure, and whether oMLX can reuse a
+  partial prefix of Qwen4's hybrid (linear-attention) layers at any position.
 
 ## /macsim
 
@@ -100,20 +132,20 @@ https://omlx.ai/benchmarks/w0rkpvrd); there is no Qwen4 or 64 GB run yet.
 /macsim                 show the last request, session totals, settings and sample numbers
 /macsim on | off        off = raw OpenRouter speed (the simulated cache stays current)
 /macsim miss            next request is a cold prefill
-/macsim quant 4bit|8bit 8bit: P0 x 0.95, G0 x 0.72 (measured; also /macsim 8bit)
-/macsim mtp on|off      off: G0 / 1.15
-/macsim table ssd|ram   ram: G0 / 0.9
+/macsim quant 4bit|8bit 8bit: prefill x0.95, generation x0.72 (also /macsim 8bit)
+/macsim mtp on|off      on: prefill x0.8, generation x1.15, worse batching
+/macsim table ssd|ram   n-gram table on SSD: generation x0.9
 ```
 
 Besides the footer line, `/macsim` compares the simulation with OpenRouter:
 
 ```text
-last: TTFT 1.1s sim vs 1.1s upstream (+0.0s) | gen 112 tok/s sim vs 182 upstream (1.6x slower) | turn 2.4s vs 1.9s (+0.5s added) | ~142 tokens | waited on upstream 0.8s before first token, 0.1s during gen
-session: 2 requests, +4.4s added | TTFT avg 1.8s sim vs 1.1s upstream | gen 121 vs 237 tok/s (2.0x slower) | upstream-limited 1 (TTFT 1, gen 0)
+last: TTFT 0.8s sim vs 0.8s upstream (+0.0s) | gen 110 tok/s sim vs 143 upstream (1.3x slower) | turn 2.1s vs 1.8s (+0.3s added) | ~150 tokens | waited on upstream 0.6s before first token, 0.2s during gen
+session: 2 requests, +1.4s added | TTFT avg 1.5s sim vs 1.5s upstream | gen 108 vs 138 tok/s (1.3x slower) | upstream-limited 2 (TTFT 1, gen 1)
 ```
 
-`1.6x slower` is how far generation was throttled below OpenRouter's speed;
-`+0.5s added` is the delay the simulation added to the turn. The session line
+`1.3x slower` is how far generation was throttled below OpenRouter's speed;
+`+0.3s added` is the delay the simulation added to the turn. The session line
 covers completed requests only (no aborts) and restarts with each new session.
 
 These choices last for the running pi process. To change the defaults or
@@ -125,8 +157,9 @@ retune once the real machine arrives, edit `config.json` and `/reload`.
 node --test pi/agent/extensions/mac-studio-sim/sim.test.ts
 ```
 
-They check the timing model against the numbers above and run the pacer
-against a fake upstream on a virtual clock: event order, content and usage are
+They check that the timing reproduces every measured row, the presets, the
+batch speedups and the shared prompt cache, and run the pacer against a fake
+upstream on a virtual clock: event order, content and usage are
 unchanged, nothing shows before upstream delivers it, OpenRouter's own timing
 is measured and a slow first token is told apart from slow streaming, tool calls
 arrive intact, abort stops both sides and keeps upstream's usage, a broken or

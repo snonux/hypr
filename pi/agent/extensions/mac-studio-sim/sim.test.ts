@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import type { AssistantMessage, AssistantMessageEvent, Context } from "@earendil-works/pi-ai";
 import {
+	batchSpeedup,
 	type Clock,
 	generationRate,
 	paceStream,
@@ -16,54 +17,69 @@ import {
 } from "./sim.ts";
 
 const cfg = JSON.parse(readFileSync(new URL("./config.json", import.meta.url), "utf8"));
-const P: SimParams = {
-	P0: cfg.prefill.P0,
-	K: cfg.prefill.K,
-	G0: cfg.generation.G0,
-	J: cfg.generation.J,
+// The measured table as is (MTP off, n-gram table in RAM, 4-bit): what the benchmark ran.
+const measured: SimParams = {
 	overheadMs: cfg.overheadMs,
-	concurrencyExponent: cfg.concurrencyExponent,
+	prefill: cfg.measured.prefill,
+	generation: cfg.measured.generation,
+	prefillFactor: 1,
+	generationFactor: 1,
+	batchSpeedup: cfg.presets.mtp.off.batchSpeedup,
 };
-const ttft = (d0: number, d1: number) => P.overheadMs / 1000 + prefillSeconds(d0, d1, P);
+// The default preset (4-bit, MTP on, n-gram table on SSD), as index.ts builds it.
+const mtpOn = cfg.presets.mtp.on;
+const P: SimParams = {
+	...measured,
+	prefillFactor: mtpOn.prefill,
+	generationFactor: mtpOn.generation * cfg.presets.table.ssd.generation,
+	batchSpeedup: mtpOn.batchSpeedup,
+};
+const ttft = (d0: number, d1: number, p = P) => p.overheadMs / 1000 + prefillSeconds(d0, d1, p);
 const near = (actual: number, expected: number, tol: number, what: string) =>
 	assert.ok(Math.abs(actual - expected) <= tol, `${what}: ${actual.toFixed(3)} not within ${tol} of ${expected}`);
 
-// --- Timing model against measured oMLX numbers ------------------------------------
-// Qwen3.5-35B-A3B 4-bit, oMLX 0.2.23, M5 Max 40-core GPU:
-// https://omlx.ai/benchmarks/w0rkpvrd. Cold TTFT = context / average PP tok/s.
-const measured = [
-	{ ctx: 8192, pp: 4018, tg: 123.5 },
-	{ ctx: 32768, pp: 3334, tg: 98.9 },
-	{ ctx: 65536, pp: 2379, tg: 70.5 },
-	{ ctx: 131072, pp: 1443, tg: 48.5 },
-];
+// --- Timing model against the measured table ---------------------------------------
 
-test("cold prefill within 15% of measured TTFT from 8K to 128K (64K ~29 s, 128K ~87 s)", () => {
-	for (const m of measured) {
-		const real = m.ctx / m.pp;
-		near(ttft(0, m.ctx) / real, 1, 0.15, `TTFT at ${m.ctx / 1024}K (measured ${real.toFixed(1)} s)`);
+test("cold TTFT reproduces every measured row (context / avg prefill tok/s)", () => {
+	for (const [ctx, tps] of measured.prefill) near(ttft(0, ctx, measured), ctx / tps, 1e-9, `TTFT at ${ctx}`);
+	// Interpolated between rows and extrapolated past the last one, always increasing.
+	let prev = 0;
+	for (let d = 0; d <= 1_048_576; d += 4096) {
+		const t = ttft(0, d, measured);
+		assert.ok(t >= prev, `TTFT never decreases (${d})`);
+		prev = t;
 	}
-	near(ttft(0, 64 * 1024), 29.0, 0.3, "64K");
-	near(ttft(0, 128 * 1024), 86.5, 0.5, "128K");
 });
 
-test("5K new tokens on 120K cached -> ~5.3 s (prefill at that depth is slow)", () => {
-	near(prefillSeconds(120_000, 125_000, P), 5.19, 0.05, "prefill only");
-	near(ttft(120_000, 125_000), 5.34, 0.05, "with 150 ms overhead");
+test("a cached prefix saves exactly its own cold prefill", () => {
+	near(prefillSeconds(120_000, 125_000, measured), prefillSeconds(0, 125_000, measured) - prefillSeconds(0, 120_000, measured), 1e-9, "split");
+	assert.equal(prefillSeconds(5000, 5000, measured), 0);
+	// 5K new tokens on 120K cached: ~5,600 tok/s at that depth (extrapolated trend).
+	near(prefillSeconds(120_000, 125_000, measured), 0.9, 0.15, "5K on 120K");
 });
 
-test("generation within 8% of measured tok/s from 8K to 128K (~49 at 128K)", () => {
-	near(generationRate(0, P), 140, 0.01, "depth 0");
-	for (const m of measured) near(generationRate(m.ctx, P) / m.tg, 1, 0.08, `tok/s at ${m.ctx / 1024}K (measured ${m.tg})`);
-	near(generationRate(128 * 1024, P), 49.4, 0.5, "128K");
+test("generation reproduces every measured row and slows past the last", () => {
+	for (const [ctx, tps] of measured.generation) near(generationRate(ctx, measured), tps, 1e-9, `tok/s at ${ctx}`);
+	near(generationRate(0, measured), 123.3, 1e-9, "flat before the first row");
+	// Past 64K: time per token keeps the 32K-64K trend.
+	const at256 = generationRate(262_144, measured);
+	assert.ok(at256 < 112 && at256 > 70, `256K extrapolated: ${at256.toFixed(1)}`);
 });
 
-test("two streams share generation as g * N^exp / N each", () => {
-	near(generationRate(0, P, 2), (140 * 2 ** P.concurrencyExponent) / 2, 1e-9, "N=2");
-	// Measured aggregate speedup (same benchmark): 1.69 at 2x, 2.35 at 4x. One exponent
-	// is a compromise: within 10% of both (2x a bit low, 4x a bit high).
-	near(2 ** P.concurrencyExponent / 1.69, 1, 0.1, "aggregate 2x speedup");
-	near(4 ** P.concurrencyExponent / 2.35, 1, 0.1, "aggregate 4x speedup");
+test("default preset: MTP prefill matches the independent 64 GB measurement at 35K", () => {
+	// Reddit via agihunt.info: oMLX with Lightning MTP, 35K cold prompt, 4709-4892 tok/s.
+	const avg = 35_000 / ttft(0, 35_000);
+	assert.ok(avg > 4500 && avg < 5100, `avg prefill ${avg.toFixed(0)} tok/s`);
+	near(generationRate(4096, P), 125.8 * 1.15 * 0.9, 1e-9, "MTP x1.15, n-gram table on SSD x0.9");
+});
+
+test("parallel streams follow the measured batch speedup", () => {
+	near(batchSpeedup(2, measured), 1.65, 1e-9, "MTP off, 2x");
+	near(batchSpeedup(4, measured), 2.45, 1e-9, "MTP off, 4x");
+	near(batchSpeedup(8, P), 2.04, 1e-9, "MTP on, 8x");
+	const f = Math.log(3 / 2) / Math.log(4 / 2); // where 3 sits between 2 and 4 in log space
+	near(batchSpeedup(3, P), Math.exp(Math.log(1.15) + f * (Math.log(1.68) - Math.log(1.15))), 1e-9, "log-log between rows");
+	near(generationRate(0, P, 2), (generationRate(0, P) * 1.15) / 2, 1e-9, "per stream = single * speedup / n");
 });
 
 // --- Prompt cache ----------------------------------------------------------------------
@@ -75,25 +91,44 @@ const ctxOf = (system: string, msgs: Context["messages"]): Context => ({
 });
 const user = (text: string) => ({ role: "user" as const, content: text, timestamp: 0 });
 
-test("cache hit covers previous prompt plus response; system change or forced miss is cold", () => {
+test("cache: own latest prompt is hot; other sessions and processes share prefixes from ssd", () => {
 	const cache = new PromptCache();
 	const first = ctxOf("sys", [user("hello")]);
 	const reply = msg();
 	reply.content = [{ type: "text", text: "hi there" }];
 	const p1 = serializePrompt(first, 10);
-	assert.equal(cache.cachedChars("s", p1), 0, "first request is a miss");
+	assert.deepEqual(cache.lookup("s", p1), { chars: 0, hot: false }, "first request is a miss");
 	cache.remember("s", p1 + serializeMessage(reply, 10));
 
 	const second = ctxOf("sys", [user("hello"), reply, user("next question")]);
 	const p2 = serializePrompt(second, 10);
-	assert.equal(cache.cachedChars("s", p2), (p1 + serializeMessage(reply, 10)).length);
-	assert.equal(cache.cachedChars("other-session", p2), 0, "sessions have separate caches");
+	assert.deepEqual(cache.lookup("s", p2), { chars: (p1 + serializeMessage(reply, 10)).length, hot: true });
+
+	// A subagent (other session) shares the system prompt and tools, restored from ssd.
+	const sub = serializePrompt(ctxOf("sys", [user("subagent task")]), 10);
+	const shared = cache.lookup("sub", sub);
+	assert.equal(shared.hot, false);
+	assert.ok(shared.chars > serializePrompt(ctxOf("sys", []), 10).length - 5, "header is shared");
+	// Prefixes from other pi processes count too.
+	assert.equal(cache.lookup("other", p2, [p2]).chars, p2.length);
 
 	const changed = serializePrompt(ctxOf("new system prompt", second.messages), 10);
-	assert.ok(cache.cachedChars("s", changed) < 20, "changed system prompt shares almost nothing");
+	assert.ok(cache.lookup("s", changed).chars < 20, "changed system prompt shares almost nothing");
 
 	cache.forceMiss();
-	assert.equal(cache.cachedChars("s", p2), 0, "forced miss");
+	assert.equal(cache.lookup("s", p2).chars, 0, "forced miss");
+	assert.equal(cache.lookup("s", p2).hot, true, "only the next request misses");
+});
+
+test("cache: a session keeps its latest prefix, older branches stay until evicted", () => {
+	const cache = new PromptCache(2);
+	cache.remember("s", "AAAA");
+	cache.remember("s", "AAAABBBB"); // extends the first: replaces it
+	cache.remember("s", "AAAACCCC"); // a new branch: both kept
+	assert.deepEqual(cache.lookup("s", "AAAABBBBxx"), { chars: 8, hot: false }, "older branch, from ssd");
+	assert.deepEqual(cache.lookup("s", "AAAACCCCxx"), { chars: 8, hot: true });
+	cache.remember("t", "ZZZZ"); // evicts the oldest entry (max 2)
+	assert.equal(cache.lookup("s", "AAAABBBBxx").chars, 4);
 });
 
 // --- Pacing with a fake upstream on a virtual clock --------------------------------------
@@ -312,7 +347,8 @@ test("fast upstream: TTFT equals simulated prefill, then paced at g(d); content 
 	near(stats.upstreamGenMs, 5 * (3 + longText.match(/.{1,40}/gs)!.length), 1, "upstream generation span");
 	assert.ok(stats.upstreamTotalMs! < 500, `upstream finished at ${stats.upstreamTotalMs} ms`);
 	near(stats.totalMs, stats.ttftMs + stats.genMs, 1, "sim turn = TTFT + generation");
-	assert.ok(stats.totalMs - stats.upstreamTotalMs! > 18_000, "simulation added the prefill and pacing delay");
+	const expectedAdded = ttft(0, 65536) * 1000 + (stats.genTokens / generationRate(65536, P)) * 1000 - stats.upstreamTotalMs!;
+	near(stats.totalMs - stats.upstreamTotalMs!, expectedAdded, 300, "simulation added the prefill and pacing delay (ms)");
 
 	// Never emit text before upstream delivered it.
 	assertNeverAhead(got, delivered);

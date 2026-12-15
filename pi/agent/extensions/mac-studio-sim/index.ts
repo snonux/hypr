@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -13,6 +14,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+	batchSpeedup,
 	generationRate,
 	type PaceStats,
 	paceStream,
@@ -20,6 +22,7 @@ import {
 	prefillSeconds,
 	serializeMessage,
 	serializePrompt,
+	type Point,
 	type SimParams,
 } from "./sim.ts";
 
@@ -27,18 +30,20 @@ const PROVIDER = "mac-studio-sim";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MODELS_JSON = path.resolve(HERE, "..", "..", "models.json");
 
-type Factors = { prefill?: number; generation?: number };
+// A preset multiplies the measured speeds; batchSpeedup replaces the
+// concurrency table (MTP changes how well streams batch).
+type Preset = { prefill?: number; generation?: number; batchSpeedup?: Point[] };
 interface SimConfig {
 	label: string;
 	upstream: { provider: string; model: string };
+	upstreamRouting?: Record<string, unknown>; // OpenRouter routing for the sim model only
 	simModelId: string;
-	charsPerToken: number;
+	charsPerToken: number; // starting estimate; recalibrated from upstream usage
 	overheadMs: number;
-	prefill: { P0: number; K: number };
-	generation: { G0: number; J: number };
-	presets: Record<"quant" | "mtp" | "table", Record<string, Factors>>;
+	measured: { source: string; prefill: Point[]; generation: Point[] };
+	presets: Record<"quant" | "mtp" | "table", Record<string, Preset>>;
 	defaults: Record<"quant" | "mtp" | "table", string>;
-	concurrencyExponent: number;
+	cache: { maxEntries: number; kvBytesPerToken: number; ssdRestoreGBps: number };
 	imageTokens: number;
 }
 
@@ -47,8 +52,9 @@ const config = JSON.parse(readFileSync(path.join(HERE, "config.json"), "utf8")) 
 const state = {
 	enabled: true,
 	choice: { ...config.defaults },
-	promptCharsPerToken: config.charsPerToken, // recalibrated from upstream usage
-	last: undefined as undefined | { ctx: number; cached: number; stats: PaceStats },
+	promptCharsPerToken: config.charsPerToken, // recalibrated from upstream usage.input
+	outputCharsPerToken: config.charsPerToken, // recalibrated from upstream usage.output
+	last: undefined as undefined | { ctx: number; cached: number; restored: boolean; stats: PaceStats },
 	// Session totals of simulated vs upstream timing, for /macsim. Reset on session_start.
 	totals: emptyTotals(),
 };
@@ -56,24 +62,26 @@ const state = {
 function emptyTotals() {
 	return { requests: 0, limited: 0, limitedTtft: 0, limitedGen: 0, tokens: 0, simGenMs: 0, upGenMs: 0, simTtftMs: 0, upTtftMs: 0, simTotalMs: 0, upTotalMs: 0 };
 }
-const cache = new PromptCache();
+const cache = new PromptCache(config.cache.maxEntries);
 let ui: ExtensionContext["ui"] | undefined;
 
 function params(): SimParams {
 	let p = 1;
 	let g = 1;
+	let batch: Point[] = [];
 	for (const key of ["quant", "mtp", "table"] as const) {
 		const f = config.presets[key][state.choice[key]] ?? {};
 		p *= f.prefill ?? 1;
 		g *= f.generation ?? 1;
+		if (f.batchSpeedup) batch = f.batchSpeedup;
 	}
 	return {
-		P0: config.prefill.P0 * p,
-		K: config.prefill.K,
-		G0: config.generation.G0 * g,
-		J: config.generation.J,
 		overheadMs: config.overheadMs,
-		concurrencyExponent: config.concurrencyExponent,
+		prefill: config.measured.prefill,
+		generation: config.measured.generation,
+		prefillFactor: p,
+		generationFactor: g,
+		batchSpeedup: batch,
 	};
 }
 
@@ -130,9 +138,57 @@ function leaseAlive(name: string, file: string): boolean {
 	}
 }
 
+// --- Prompt cache shared by every pi process ----------------------------------------
+// oMLX's cache serves every client, and its SSD tier survives restarts. Subagents
+// run as separate pi processes, so each process also writes its sessions' latest
+// prefix to a file (one per session, <pid>-<session hash>) and reads the other
+// processes' files, which outlive pi itself like oMLX's SSD cache does. Failures
+// only cost cache hits, never the request.
+const CACHE_DIR = path.join(process.env.XDG_RUNTIME_DIR || tmpdir(), "mac-studio-sim-cache");
+
+function persistPrefix(session: string, text: string): void {
+	const id = createHash("sha1").update(session).digest("hex").slice(0, 12);
+	try {
+		mkdirSync(CACHE_DIR, { recursive: true });
+		writeFileSync(path.join(CACHE_DIR, `${process.pid}-${id}`), text);
+		pruneSharedPrefixes();
+	} catch {}
+}
+
+// Prefixes cached by other pi processes, live or gone.
+function sharedPrefixes(): string[] {
+	const texts: string[] = [];
+	try {
+		for (const name of readdirSync(CACHE_DIR)) {
+			if (name.startsWith(`${process.pid}-`)) continue; // ours are in memory
+			texts.push(readFileSync(path.join(CACHE_DIR, name), "utf8"));
+		}
+	} catch {}
+	return texts;
+}
+
+// Keeps the newest cache.maxEntries files, like a bounded SSD cache.
+function pruneSharedPrefixes(): void {
+	const files = readdirSync(CACHE_DIR)
+		.map((name) => ({ file: path.join(CACHE_DIR, name), at: statSync(path.join(CACHE_DIR, name)).mtimeMs }))
+		.sort((x, y) => y.at - x.at);
+	for (const { file } of files.slice(config.cache.maxEntries)) unlinkSync(file);
+}
+
+// Seconds to load a cached prefix of `tokens` back from SSD: its KV bytes at
+// the SSD's read speed, and never more than prefilling it again would take.
+function restoreSeconds(tokens: number, p: SimParams): number {
+	const load = (tokens * config.cache.kvBytesPerToken) / (config.cache.ssdRestoreGBps * 1e9);
+	return Math.min(load, prefillSeconds(0, tokens, p));
+}
+
 // --- Status line ---------------------------------------------------------------
 
-const kTok = (n: number) => (n >= 1000 ? `${Math.round(n / 1000)}K` : `${Math.round(n)}`);
+// Binary K like context sizes are quoted (65536 = 64K).
+const kTok = (n: number) => (n >= 1024 ? `${Math.round(n / 1024)}K` : `${Math.round(n)}`);
+
+// "cached 9K", or "cached 9K from ssd" when the prefix had to be restored.
+const cachedText = (tokens: number, restored: boolean) => `cached ${kTok(tokens)}${restored ? " from ssd" : ""}`;
 
 function showStatus(text: string | undefined): void {
 	ui?.setStatus(PROVIDER, text);
@@ -144,7 +200,7 @@ function statusText(): string {
 	const last = state.last;
 	if (!last) return `${parts[0]} | ready`;
 	const s = last.stats;
-	parts.push(`ctx ${kTok(last.ctx)}`, `cached ${kTok(last.cached)}`);
+	parts.push(`ctx ${kTok(last.ctx)}`, cachedText(last.cached, last.restored));
 	// ttftMs is 0 only when nothing was shown (it includes the 150 ms overhead).
 	if (s.ttftMs > 0) parts.push(`TTFT ${sec(s.ttftMs)}`);
 	if (s.aborted) parts.push("aborted");
@@ -232,10 +288,12 @@ function streamMacStudio(model: Model<any>, context: Context, options?: SimpleSt
 
 	const cpt = state.promptCharsPerToken;
 	const promptTokens = prompt.length / cpt;
-	const cachedTokens = Math.min(cache.cachedChars(session, prompt) / cpt, promptTokens);
+	const hit = cache.lookup(session, prompt, sharedPrefixes());
+	const cachedTokens = Math.min(hit.chars / cpt, promptTokens);
 	const p = params();
-	const prefill = p.overheadMs / 1000 + prefillSeconds(cachedTokens, promptTokens, p);
-	showStatus(`${config.label} | ctx ${kTok(promptTokens)} | cached ${kTok(cachedTokens)} | prefill ~${prefill.toFixed(1)}s`);
+	const restore = hit.hot ? 0 : restoreSeconds(cachedTokens, p);
+	const prefill = p.overheadMs / 1000 + restore + prefillSeconds(cachedTokens, promptTokens, p);
+	showStatus(`${config.label} | ctx ${kTok(promptTokens)} | ${cachedText(cachedTokens, restore > 0)} | prefill ~${prefill.toFixed(1)}s`);
 
 	const out = createAssistantMessageEventStream();
 	const release = acquireLease();
@@ -247,12 +305,13 @@ function streamMacStudio(model: Model<any>, context: Context, options?: SimpleSt
 		params: p,
 		promptTokens,
 		cachedTokens,
-		charsPerToken: config.charsPerToken,
+		restoreSeconds: restore,
+		charsPerToken: state.outputCharsPerToken,
 		load: activeRequests,
 		parsePartialJson: (json) => parseStreamingJson(json),
 	})
 		.then((stats) => {
-			recordResult(stats, session, prompt, imagePad, promptTokens, cachedTokens);
+			recordResult(stats, { session, prompt, imagePad, promptTokens, cachedTokens, restored: restore > 0 });
 			showStatus(statusText());
 		})
 		.catch((error) => out.push({ type: "error", reason: "error", error: pacerError(model, error) }))
@@ -269,7 +328,7 @@ function streamMacStudio(model: Model<any>, context: Context, options?: SimpleSt
 // with a cold prefill.
 function rawStream(upstreamModel: Model<any>, context: Context, options: SimpleStreamOptions | undefined, session: string, prompt: string, imagePad: number) {
 	const raw = streamSimple(upstreamModel, context, options);
-	void raw.result().then((final) => cache.remember(session, prompt + serializeMessage(final, imagePad)));
+	void raw.result().then((final) => remember(session, prompt + serializeMessage(final, imagePad)));
 	return raw;
 }
 
@@ -290,17 +349,25 @@ function linkedAbort(callerSignal: AbortSignal | undefined): { signal: AbortSign
 	};
 }
 
+function remember(session: string, text: string): void {
+	cache.remember(session, text);
+	persistPrefix(session, text);
+}
+
+type Request = { session: string; prompt: string; imagePad: number; promptTokens: number; cachedTokens: number; restored: boolean };
+
 // After a request: remember the prompt plus response for the next cache lookup,
 // recalibrate chars/token from upstream's usage, keep the last request's numbers
 // for the footer and add it to the session totals for /macsim.
-function recordResult(stats: PaceStats, session: string, prompt: string, imagePad: number, promptTokens: number, cachedTokens: number): void {
+function recordResult(stats: PaceStats, r: Request): void {
 	const final = stats.final;
 	if (final) {
-		cache.remember(session, prompt + serializeMessage(final, imagePad));
+		remember(r.session, r.prompt + serializeMessage(final, r.imagePad));
+		calibrate(final, r.prompt.length, stats.aborted);
 		const u = final.usage;
 		const input = u.input + u.cacheRead + u.cacheWrite;
-		if (input > 0) state.promptCharsPerToken = Math.min(6, Math.max(2, prompt.length / input));
-		state.last = { ctx: input > 0 ? input + u.output : promptTokens + stats.genTokens, cached: cachedTokens, stats };
+		const ctx = input > 0 ? input + u.output : r.promptTokens + stats.genTokens;
+		state.last = { ctx, cached: r.cachedTokens, restored: r.restored, stats };
 	}
 	// Only completed requests count, so both sides cover the same work.
 	if (stats.aborted || stats.upstreamTotalMs === undefined || stats.upstreamTtftMs === undefined) return;
@@ -316,6 +383,25 @@ function recordResult(stats: PaceStats, session: string, prompt: string, imagePa
 	t.upTtftMs += stats.upstreamTtftMs;
 	t.simTotalMs += stats.totalMs;
 	t.upTotalMs += stats.upstreamTotalMs;
+}
+
+// Chars per token from upstream's reported usage, clamped to a sane range: the
+// prompt side from input tokens, the output side (text, thinking, tool-call
+// JSON, which pace generation) from output tokens. Aborted answers are skipped:
+// their shown content is shorter than what upstream billed.
+function calibrate(final: AssistantMessage, promptChars: number, aborted: boolean): void {
+	const clamp = (x: number) => Math.min(6, Math.max(2, x));
+	const u = final.usage;
+	const input = u.input + u.cacheRead + u.cacheWrite;
+	if (input > 0) state.promptCharsPerToken = clamp(promptChars / input);
+	if (aborted || u.output < 20) return; // too few tokens to measure
+	let chars = 0;
+	for (const b of final.content) {
+		if (b.type === "text") chars += b.text.length;
+		else if (b.type === "thinking") chars += b.thinking.length;
+		else if (b.type === "toolCall") chars += JSON.stringify(b.arguments).length;
+	}
+	if (chars > 0) state.outputCharsPerToken = clamp(chars / u.output);
 }
 
 // The error message pi stores when the pacer itself fails (not upstream).
@@ -353,16 +439,19 @@ const upstreamApi: string = upstreamModelConfig?.api ?? upstreamProvider?.api ??
 
 function describe(): string {
 	const p = params();
-	const ttft = (d: number) => `${(p.overheadMs / 1000 + prefillSeconds(0, d, p)).toFixed(1)}s`;
-	const tps = (d: number) => `${Math.round(generationRate(d, p))}`;
+	const depths = [4096, 16384, 65536, 131072, 262144];
+	const ttft = depths.map((d) => `${kTok(d)} ${(p.overheadMs / 1000 + prefillSeconds(0, d, p)).toFixed(1)}s`).join(", ");
+	const tps = depths.map((d) => `${kTok(d)} ${Math.round(generationRate(d, p))}`).join(", ");
+	const batch = [2, 4, 8].map((n) => `${n}x ${batchSpeedup(n, p).toFixed(2)}`).join(", ");
 	return [
 		statusText(),
 		...throttleText(),
-		`simulation ${state.enabled ? "on" : "off"}; preset quant=${state.choice.quant} mtp=${state.choice.mtp} table=${state.choice.table}`,
-		`P0 ${Math.round(p.P0)} tok/s, G0 ${Math.round(p.G0)} tok/s, overhead ${p.overheadMs} ms, upstream ${config.upstream.provider}/${config.upstream.model}`,
-		`cold TTFT: 16K ${ttft(16384)}, 64K ${ttft(65536)}, 128K ${ttft(131072)}`,
-		`generation: 16K ${tps(16384)}, 64K ${tps(65536)}, 128K ${tps(131072)}, 256K ${tps(262144)} tok/s`,
-		`prompt chars/token ${state.promptCharsPerToken.toFixed(2)}, requests in flight ${activeRequests()}`,
+		`simulation ${state.enabled ? "on" : "off"}; preset quant=${state.choice.quant} mtp=${state.choice.mtp} table=${state.choice.table}` +
+			` (prefill x${p.prefillFactor.toFixed(2)}, generation x${p.generationFactor.toFixed(2)})`,
+		`cold TTFT: ${ttft}`,
+		`generation tok/s: ${tps}`,
+		`parallel streams, aggregate speedup: ${batch}; requests in flight ${activeRequests()}`,
+		`chars/token: prompt ${state.promptCharsPerToken.toFixed(2)}, output ${state.outputCharsPerToken.toFixed(2)}; upstream ${config.upstream.provider}/${config.upstream.model}`,
 	].join("\n");
 }
 
@@ -389,7 +478,12 @@ export default function macStudioSim(pi: ExtensionAPI): void {
 				id: config.simModelId,
 				name: `${upstreamModelConfig.name} [${config.label}]`,
 				api: PROVIDER,
-				compat: mergeCompat(upstreamProvider.compat, upstreamModelConfig.compat),
+				// pi's merge, plus the sim's own OpenRouter routing (lowest latency
+				// first, so OpenRouter holds back the simulated TTFT less often).
+				compat: mergeCompat(
+					mergeCompat(upstreamProvider.compat, upstreamModelConfig.compat),
+					config.upstreamRouting ? { openRouterRouting: config.upstreamRouting } : undefined,
+				),
 			},
 		],
 		streamSimple: streamMacStudio,
