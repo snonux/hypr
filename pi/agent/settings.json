@@ -1,6 +1,7 @@
 {
   "lastChangelogVersion": "1.10.0",
-  "defaultProvider": "mac-studio-sim",
-  "defaultModel": "qwen4-35b-a3b",
-  "defaultThinkingLevel": "high"
+  "defaultProvider": "ollama-cloud",
+  "defaultModel": "glm-5.3-flash:cloud",
+  "defaultThinkingLevel": "high",
+  "theme": "dark"
 }
