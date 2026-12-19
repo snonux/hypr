@@ -84,3 +84,6 @@ abbr pimacg pi --model mac-studio-sim/gemma4-31b
 # Mistral 5 Nano (95B, 7B active) paced to the same Mac as its 3-bit build; an estimate, answers from OpenRouter
 abbr pi-macsim-mistral5-nano pi --model mac-studio-sim/mistral5-nano-95b-a7b
 abbr pimacm pi --model mac-studio-sim/mistral5-nano-95b-a7b
+# Muse Glimmer 1.5 (30B dense) timing on the same Mac; answers from its predecessor Glimmer 30B until 1.5 has a tool-calling endpoint
+abbr pi-macsim-muse-glimmer pi --model mac-studio-sim/muse-glimmer-1.5-30b
+abbr pimacgl pi --model mac-studio-sim/muse-glimmer-1.5-30b

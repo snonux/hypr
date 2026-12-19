@@ -3,18 +3,20 @@
 Makes a cloud model feel like it will on a Mac Studio M5 Max 64 GB running
 oMLX. The answers are the cloud model's, unchanged; only the timing changes:
 time to first token follows a simulated prefill (with prompt cache hits and
-misses), and tokens stream at simulated generation speed. Three models:
+misses), and tokens stream at simulated generation speed. Four models:
 
 | model | answers from | on the simulated Mac |
 |-------|--------------|----------------------|
 | `mac-studio-sim/qwen4-35b-a3b` | OpenRouter `qwen/qwen4-35b-a3b` | MoE, 3B active: ~5,000 tok/s prefill, ~125 tok/s generation |
 | `mac-studio-sim/gemma4-31b` | Ollama cloud `gemma4:31b-cloud` (your subscription, `OLLAMA_API_KEY`) | dense 31B: ~700 tok/s prefill, ~38 tok/s with DFlash (~26 without) |
 | `mac-studio-sim/mistral5-nano-95b-a7b` | OpenRouter `mistralai/mistral-5-nano` | MoE, 7B active, as the 3-bit oQ3e build (45.5 GB loaded) with MTP depth 1: ~2,600-3,200 tok/s prefill, ~75 tok/s generation falling to ~51 at 195K, context capped at 195K. An estimate: nobody has measured this model on a 64 GB M5 Max yet (`measured.source` in `config.json` says what it rests on) |
+| `mac-studio-sim/muse-glimmer-1.5-30b` | OpenRouter `meta/muse-glimmer-30b`, the predecessor: nobody serves Glimmer 1.5 with tool calls yet, so only the timing is 1.5's | dense 30B, INT4 with the DFlash-2 drafter: ~1,400 tok/s prefill falling to ~810 at 128K, ~56 tok/s generation falling to ~46 (Meta's M5 Max figures; ~28 without the drafter) |
 
 ```bash
 pimac        # = pi --model mac-studio-sim/qwen4-35b-a3b
 pimacg       # = pi --model mac-studio-sim/gemma4-31b
 pimacm       # = pi --model mac-studio-sim/mistral5-nano-95b-a7b
+pimacgl      # = pi --model mac-studio-sim/muse-glimmer-1.5-30b
 ```
 
 Each model has its own benchmark table, presets, chars/token calibration and
