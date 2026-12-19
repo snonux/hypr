@@ -44,6 +44,7 @@ type Preset = { prefill?: number; generation?: number; batchSpeedup?: Point[] };
 interface ModelConfig {
 	upstream: { provider: string; model: string };
 	upstreamRouting?: Record<string, unknown>; // OpenRouter routing for this sim model only
+	contextWindow?: number; // what fits in the simulated Mac's memory, if less than upstream's window
 	charsPerToken: number; // starting estimate; recalibrated from upstream usage
 	kvBytesPerToken: number; // KV cache size, for restoring a prefix from SSD
 	thinkingHistory?: ThinkingHistory; // how the chat template renders earlier thinking
@@ -643,6 +644,8 @@ export default function macStudioSim(pi: ExtensionAPI): void {
 			...model,
 			id: sim.id,
 			name: `${model.name} [${config.label}]`,
+			// The Mac's memory, not the cloud's, bounds the context: pi then compacts where the Mac would have to.
+			contextWindow: Math.min(model.contextWindow, sim.cfg.contextWindow ?? model.contextWindow),
 			api: PROVIDER,
 			// pi's merge, so the sim model reports the upstream model's behavior.
 			compat: mergeCompat(provider.compat, model.compat),

@@ -73,9 +73,14 @@ abbr pi-openrouter-qwen36-35b pi --provider openrouter --model qwen/qwen3.6-35b-
 abbr pior36moe pi --provider openrouter --model qwen/qwen3.6-35b-a3b
 abbr pi-openrouter-qwen4-35b-a3b pi --provider openrouter --model qwen/qwen4-35b-a3b
 abbr pior4 pi --provider openrouter --model qwen/qwen4-35b-a3b
+abbr pi-openrouter-mistral5-nano pi --provider openrouter --model mistralai/mistral-5-nano
+abbr piorm5 pi --provider openrouter --model mistralai/mistral-5-nano
 # Same model, paced to Mac Studio M5 Max speed (pi/agent/extensions/mac-studio-sim)
 abbr pi-macsim-qwen4-35b-a3b pi --model mac-studio-sim/qwen4-35b-a3b
 abbr pimac pi --model mac-studio-sim/qwen4-35b-a3b
 # Gemma 4 31B (dense) paced to the same Mac; answers from Ollama cloud (OLLAMA_API_KEY)
 abbr pi-macsim-gemma4-31b pi --model mac-studio-sim/gemma4-31b
 abbr pimacg pi --model mac-studio-sim/gemma4-31b
+# Mistral 5 Nano (95B, 7B active) paced to the same Mac as its 3-bit build; an estimate, answers from OpenRouter
+abbr pi-macsim-mistral5-nano pi --model mac-studio-sim/mistral5-nano-95b-a7b
+abbr pimacm pi --model mac-studio-sim/mistral5-nano-95b-a7b

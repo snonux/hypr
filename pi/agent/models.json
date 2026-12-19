@@ -899,8 +899,32 @@
             "supportsDeveloperRole": false,
             "maxTokensField": "max_tokens",
             "openRouterRouting": {
-              "quantizations": ["fp8"]
+              "quantizations": [
+                "fp8"
+              ]
             }
+          }
+        },
+        {
+          "id": "mistralai/mistral-5-nano",
+          "name": "Mistral 5 Nano 95B-A7B (MoE)",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "cost": {
+            "input": 0.042,
+            "output": 0.12,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 1048576,
+          "maxTokens": 65536,
+          "compat": {
+            "thinkingFormat": "openrouter",
+            "supportsDeveloperRole": false,
+            "maxTokensField": "max_tokens"
           }
         },
         {
