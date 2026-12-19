@@ -56,8 +56,10 @@ abbr pik3 pi --provider ollama-cloud --model kimi-k3:cloud
 abbr kimi pi --provider ollama-cloud --model kimi-k3.1-pro:cloud
 abbr pi-ollama-glm52-756b pi --provider ollama-cloud --model glm-5.2:cloud
 abbr pi-ollama-glm53-756b pi --provider ollama-cloud --model glm-5.3:cloud
+abbr pi-ollama-glm54-756b pi --provider ollama-cloud --model glm-5.4:cloud
 abbr pi-ollama-glm53-flash pi --provider ollama-cloud --model glm-5.3-flash:cloud
-abbr glm pi --provider ollama-cloud --model glm-5.3:cloud
+abbr glm pi --provider ollama-cloud --model glm-5.4:cloud
+abbr glm54 pi --provider ollama-cloud --model glm-5.4:cloud
 abbr glm-flash pi --provider ollama-cloud --model glm-5.3-flash:cloud
 abbr pi-ollama-gpt-oss-20b pi --provider ollama-cloud --model gpt-oss:20b-cloud
 abbr pi-ollama-gpt-oss-120b pi --provider ollama-cloud --model gpt-oss:120b-cloud
