@@ -298,6 +298,7 @@ Custom extensions live in `pi/agent/extensions/` and are loaded automatically vi
 | `reload-runtime` | `/reload-runtime` command — hot-reloads extensions without restarting Pi |
 | `context-tokens` | Footer shows how much is in the context window as tokens, e.g. `9.0k/1.0M 0.9%` instead of only `0.9%/1.0M` |
 | `qwen-coder-hint` | Tells Qwen Coder models there is no `submit` tool, so they end with a final answer |
+| `quiet-mode` | `/quiet` command — Amp-like view, on by default (`/quiet off` to disable): no thinking, one line per tool call; `Ctrl+O` shows everything |
 | `agent-plan-mode` | Integrates task management into Pi sessions |
 | `mac-studio-sim` | Models paced to Mac Studio M5 Max prefill and generation speed: `mac-studio-sim/qwen4-35b-a3b` (OpenRouter Qwen4 35B-A3B, `pimac`) `mac-studio-sim/gemma4-31b` (Ollama cloud Gemma 4 31B, `pimacg`), `mac-studio-sim/mistral5-nano-95b-a7b` (OpenRouter Mistral 5 Nano as its 3-bit build, an estimate, `pimacm`) and `mac-studio-sim/muse-glimmer-1.5-30b` (OpenRouter Muse Glimmer 1.5 paced to M5 Max, `pimacgl`); `/macsim` |
 
