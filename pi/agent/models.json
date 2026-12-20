@@ -723,6 +723,22 @@
           "maxTokens": 8192
         },
         {
+          "id": "ergo:cloud",
+          "name": "Amazon ergo 1.1T [ollama]",
+          "reasoning": true,
+          "input": [
+            "text"
+          ],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 1048576,
+          "maxTokens": 32768
+        },
+        {
           "id": "kimi-k3:cloud",
           "name": "kimi k3 2.8T [ollama]",
           "reasoning": true,

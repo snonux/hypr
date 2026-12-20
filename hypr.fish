@@ -44,7 +44,8 @@ abbr piq38 pi --provider ollama --model qwen3.8:27b
 
 # Ollama cloud models (name-version-paramcount). Default kimi is kimi-k3.1-pro
 # (replaces kimi-k2.7-code; chat + tool-call curl tests passed for kimi-k3.1-pro
-# and kimi-k3 on 2026-11-17, 1M context, tools capability).
+# and kimi-k3 on 2026-11-17, 1M context, tools capability). ergo (Amazon,
+# 1.1T, text-only, thinking + tools) added 2026-12-20, chat + tool tests passed.
 abbr pi-ollama-kimi-k26-1042b pi --provider ollama-cloud --model kimi-k2.6:cloud
 abbr pik6 pi --provider ollama-cloud --model kimi-k2.6:cloud
 abbr pi-ollama-kimi-k3-28t pi --provider ollama-cloud --model kimi-k3:cloud
@@ -67,6 +68,8 @@ abbr pi-ollama-minimax-m3 pi --provider ollama-cloud --model minimax-m3:cloud
 abbr pi-ollama-gemma4-31b pi --provider ollama-cloud --model gemma4:31b-cloud
 abbr pi-ollama-inkling2-small-594b pi --provider ollama-cloud --model inkling-2-small:cloud
 abbr inkling pi --provider ollama-cloud --model inkling-2-small:cloud
+abbr pi-ollama-ergo-11t pi --provider ollama-cloud --model ergo:cloud
+abbr ergo pi --provider ollama-cloud --model ergo:cloud
 
 # OpenRouter cloud models (OPENROUTER_API_KEY required)
 abbr pi-openrouter-qwen38-27b pi --provider openrouter --model qwen/qwen3.8-27b
