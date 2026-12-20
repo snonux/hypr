@@ -80,6 +80,8 @@ abbr pi-openrouter-qwen4-35b-a3b pi --provider openrouter --model qwen/qwen4-35b
 abbr pior4 pi --provider openrouter --model qwen/qwen4-35b-a3b
 abbr pi-openrouter-mistral5-nano pi --provider openrouter --model mistralai/mistral-5-nano
 abbr piorm5 pi --provider openrouter --model mistralai/mistral-5-nano
+abbr pi-openrouter-muse-glimmer-1.5 pi --provider openrouter --model meta/muse-glimmer-1.5
+abbr piorgl15 pi --provider openrouter --model meta/muse-glimmer-1.5
 # Same model, paced to Mac Studio M5 Max speed (pi/agent/extensions/mac-studio-sim)
 abbr pi-macsim-qwen4-35b-a3b pi --model mac-studio-sim/qwen4-35b-a3b
 abbr pimac pi --model mac-studio-sim/qwen4-35b-a3b
