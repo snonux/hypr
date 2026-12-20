@@ -9,7 +9,7 @@ misses), and tokens stream at simulated generation speed. Four models:
 |-------|--------------|----------------------|
 | `mac-studio-sim/qwen4-35b-a3b` | OpenRouter `qwen/qwen4-35b-a3b` | MoE, 3B active: ~5,000 tok/s prefill, ~125 tok/s generation |
 | `mac-studio-sim/gemma4-31b` | Ollama cloud `gemma4:31b-cloud` (your subscription, `OLLAMA_API_KEY`) | dense 31B: ~700 tok/s prefill, ~38 tok/s with DFlash (~26 without) |
-| `mac-studio-sim/mistral5-nano-95b-a7b` | OpenRouter `mistralai/mistral-5-nano` | MoE, 7B active, as the 3-bit oQ3e build (45.5 GB loaded) with MTP depth 1: ~2,600-3,200 tok/s prefill, ~75 tok/s generation falling to ~51 at 195K, context capped at 195K. An estimate: nobody has measured this model on a 64 GB M5 Max yet (`measured.source` in `config.json` says what it rests on) |
+| `mac-studio-sim/mistral5-nano-95b-a7b` | OpenRouter `mistralai/mistral-5-nano` | 3-bit oQ3e-mtp with Lightning MTP on. Estimated prose pacing on a 64 GB M5 Max is 1,860 tok/s prefill and 63.4 tok/s generation at 4K, falling to 1,550 and 51.9 at the 196,608-token simulation cap. See [Mistral 5 Nano](#mistral-5-nano). |
 | `mac-studio-sim/muse-glimmer-1.5-30b` | OpenRouter `meta/muse-glimmer-1.5` with tool calling, paced with the published 1.5 measurements through 128K | dense 30B, INT4 with the DFlash-2 drafter: ~1,400 tok/s prefill falling to ~810 at 128K, ~56 tok/s generation falling to ~46 (Meta's M5 Max figures; ~28 without the drafter) | The upstream requires reasoning, so the model configuration uses OpenRouter’s default when Pi sends no explicit reasoning level.
 
 ```bash
@@ -113,11 +113,11 @@ the transcript, and the upstream call goes through `ctx.modelRegistry`.
 
 ## Timing model
 
-Timing comes from a measured benchmark table in `config.json`, as oMLX's
-benchmark reports it: per context length, the average cold prefill tok/s and
-the generation tok/s. Between rows it interpolates (cost per prompt token
-constant between rows, time per generated token linear in depth), so every
-measured point is reproduced exactly. Past the last row both keep their trend.
+The timing tables in `config.json` store the average cold prefill and
+generation rates at each context length. The simulator interpolates cost per
+prompt token between prefill rows and time per generated token across decode
+rows. It reproduces each table point exactly. Past the last row both rates
+continue along the same trend.
 A cached prefix saves exactly its own cold prefill; the 150 ms overhead is
 paid by every request.
 
@@ -224,6 +224,29 @@ For Gemma 4:
   TurboQuant KV 4-bit cuts that to a quarter. Not simulated, as for Qwen4.
 - **The thinking drop at each new user message** follows Google's guide; the
   stock chat template has had bugs here, and oMLX may render it differently.
+
+### Mistral 5 Nano
+
+The prose baseline is the 64 GB M4 Max (40-core GPU) running the 3-bit
+oQ3e-mtp build in oMLX 0.8.7 with Lightning MTP. The English novel test
+measured 920.3 prefill and 54.6 generation tok/s at 1,024 tokens, and 928.7
+and 56.4 at 4,096 tokens. [oMLX M4 Max baseline](https://omlx.ai/benchmarks/performance/jpt2xxna)
+
+The short-context estimate applies a 2× prefill factor. This rounds down
+the 4K ratio between the slower 64 GB M5 Max Python run and the M4 Max
+prose baseline. Those Python runs measured 1,899–3,128 prefill and 89.6–99.6
+generation tok/s at 4K. They use a different workload and oMLX version.
+The estimate scales prose generation by Apple's 614/546 GB/s memory
+bandwidth ratio. Lightning MTP is already included in the baseline.
+[M5 Max run 1](https://omlx.ai/benchmarks/performance/3v38vob2) ·
+[M5 Max run 2](https://omlx.ai/benchmarks/performance/vo3oejn3) ·
+[Apple chip comparison](https://www.apple.com/mac/compare/?modelList=MacBook-Pro-16-M5-Max%2CMacBook-Pro-16-M4-Max)
+
+Beyond 4K, the estimates borrow the relative changes through 200K from
+an M5 Pro run of the same 3-bit build with Python prompts, 8-bit Affine
+KV and MTP off. The simulator uses the 200K ratios at its 196,608-token
+cap. Memory fit at that cap on the 64 GB M5 Max is unverified.
+[oMLX M5 Pro context curve](https://omlx.ai/benchmarks/performance/jp53i00e)
 
 ## /macsim
 
