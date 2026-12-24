@@ -2,21 +2,28 @@
 
 # Run: ruby test/cli_test.rb (needs the minitest gem, which is not in the Gemfile)
 require 'minitest/autorun'
+require 'tmpdir'
 
 module HyperstackVM
   # Normally defined by hyperstack.rb, which cannot be loaded without running the CLI.
   class Error < StandardError; end
+
+  # Replaces the dashboard in watcher.rb, which polls over SSH until interrupted.
+  VllmWatcher = Struct.new(:config_loaders, keyword_init: true) do
+    def run = config_loaders.each { |loader| loader.config.watch }
+  end
 end
 
 require_relative '../lib/hyperstack/cli'
 
 # Parses and dispatches for real, but records the VM each command reaches instead of
-# reading state files or contacting Hyperstack.
+# contacting Hyperstack. The state file of a VM is <state_dir>/<vm>.json.
 class RecordingCLI < HyperstackVM::CLI
-  Loader = Struct.new(:path) { def config = path[/vm(\d)\.toml\z/, 1] }
+  Loader = Struct.new(:path, :config)
 
-  Manager = Struct.new(:vm, :calls) do
-    %i[create delete status test list_models switch_model].each do |name|
+  # Doubles as the loader's config, which the CLI passes straight to build_manager.
+  Manager = Struct.new(:vm, :state_file, :calls) do
+    %i[create delete status watch test list_models switch_model].each do |name|
       define_method(name) { |**opts| calls << [vm, name, opts] }
     end
 
@@ -25,18 +32,22 @@ class RecordingCLI < HyperstackVM::CLI
 
   attr_reader :calls
 
-  def initialize(argv)
-    super
+  def initialize(argv, state_dir = nil)
+    super(argv)
+    @state_dir = state_dir
     @calls = []
   end
 
   private
 
-  def load_loader(path) = Loader.new(path)
-  def build_manager(vm, **) = Manager.new(vm, calls)
-  def vm1_alive? = true
-  def run_create_both(**opts) = %w[1 2].each { |vm| build_manager(vm).create(**opts) }
-  def run_delete_both(**opts) = %w[1 2].each { |vm| build_manager(vm).delete(**opts) }
+  def load_loader(path)
+    vm = path[/vm(\d)\.toml\z/, 1]
+    Loader.new(path, Manager.new(vm, "#{@state_dir}/#{vm}.json", calls))
+  end
+
+  def build_manager(config, **) = config
+  def run_create_both(**opts) = pair_config_loaders.each { |loader| loader.config.create(**opts) }
+  def run_delete_both(**opts) = pair_config_loaders.each { |loader| loader.config.delete(**opts) }
 end
 
 class CLITest < Minitest::Test
@@ -55,6 +66,22 @@ class CLITest < Minitest::Test
           assert_equal leading, run_cli(line), line
         end
       end
+    end
+  end
+
+  ['test', 'status', 'watch', 'model list'].each do |command|
+    # An explicit --vm names the machine to act on, so local state must not redirect it.
+    define_method("test_explicit_vm_option_ignores_local_state_for_#{command.tr(' ', '_')}") do
+      [%w[2], %w[1], %w[1 2], []].product(TARGETS.to_a) do |active, (vm, targets)|
+        ["--vm #{vm} #{command}", "#{command} --vm #{vm}"].each do |line|
+          assert_equal targets, run_cli(line, active: active).map(&:first), "#{line} with active VMs #{active}"
+        end
+      end
+    end
+
+    # Only without --vm may a command move on from an absent VM1 to the VM that is up.
+    define_method("test_omitted_vm_option_finds_the_active_vm_for_#{command.tr(' ', '_')}") do
+      %w[1 2].each { |vm| assert_equal [vm], run_cli(command, active: [vm]).map(&:first) }
     end
   end
 
@@ -77,9 +104,13 @@ class CLITest < Minitest::Test
 
   private
 
-  def run_cli(line)
-    cli = RecordingCLI.new(line.split)
-    capture_io { cli.run }
-    cli.calls
+  # Runs a command line with a state file in place for each of the active VMs.
+  def run_cli(line, active: %w[1])
+    Dir.mktmpdir do |dir|
+      active.each { |vm| File.write("#{dir}/#{vm}.json", '{"vm_id": 7, "public_ip": "192.0.2.7"}') }
+      cli = RecordingCLI.new(line.split, dir)
+      capture_io { cli.run }
+      cli.calls
+    end
   end
 end

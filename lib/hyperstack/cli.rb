@@ -13,6 +13,8 @@ module HyperstackVM
     def initialize(argv)
       @argv = argv.dup
       @vm = '1'
+      # Whether --vm was given: @vm alone cannot tell an explicit 1 from the default.
+      @vm_explicit = false
       @speculative = extract_speculative_flag!(@argv)
     end
 
@@ -98,6 +100,7 @@ module HyperstackVM
         opts.on('--vm 1|2|both', 'Target VM (default: 1)') do |value|
           raise Error, "Invalid --vm value #{value.inspect}. Use 1, 2, or both." unless %w[1 2 both].include?(value)
           @vm = value
+          @vm_explicit = true
         end
         opts.on('-h', '--help', 'Show help') do
           show_help
@@ -182,11 +185,12 @@ module HyperstackVM
       false
     end
 
-    # When the user runs a command with the default --vm 1 but VM1 has not yet been
-    # provisioned (or its tracked VM is dead), fall back to whichever VMs actually
-    # have active state files so the command is useful even with only VM2 running.
+    # When the user omits --vm but VM1 has not yet been provisioned (or its tracked VM
+    # is dead), fall back to whichever VMs actually have active state files so the
+    # command is useful even with only VM2 running. An explicit --vm 1 stays on VM1:
+    # falling back there would report on VM2 as if it were the VM that was asked for.
     def default_or_active_loaders
-      if @vm == '1' && !vm1_alive?
+      if !@vm_explicit && !vm1_alive?
         active_config_loaders
       else
         selected_config_loaders
