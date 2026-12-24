@@ -35,17 +35,7 @@ module HyperstackVM
     end
 
     def run
-      @global_parser = OptionParser.new do |opts|
-        opts.banner = 'Usage: ruby hyperstack.rb [--vm 1|2|both] <create|delete|status|watch|test|model> [options]'
-        opts.on('--vm 1|2|both', 'Target VM (default: 1)') do |value|
-          raise Error, "Invalid --vm value #{value.inspect}. Use 1, 2, or both." unless %w[1 2 both].include?(value)
-          @vm = value
-        end
-        opts.on('-h', '--help', 'Show help') do
-          show_help
-          exit 0
-        end
-      end
+      @global_parser = build_global_parser
       @global_parser.order!(@argv)
 
       command = @argv.shift
@@ -54,6 +44,15 @@ module HyperstackVM
         exit 0
       end
 
+      # Before dispatch, because @vm decides which options a command accepts.
+      parse_trailing_vm_options!(@argv)
+      dispatch(command)
+    end
+
+    private
+
+    # Parses the command's own options and runs it on the VMs selected with --vm.
+    def dispatch(command)
       case command
       when 'create'
         if @vm == 'both'
@@ -93,7 +92,30 @@ module HyperstackVM
       end
     end
 
-    private
+    def build_global_parser
+      OptionParser.new do |opts|
+        opts.banner = 'Usage: ruby hyperstack.rb [--vm 1|2|both] <create|delete|status|watch|test|model> [options]'
+        opts.on('--vm 1|2|both', 'Target VM (default: 1)') do |value|
+          raise Error, "Invalid --vm value #{value.inspect}. Use 1, 2, or both." unless %w[1 2 both].include?(value)
+          @vm = value
+        end
+        opts.on('-h', '--help', 'Show help') do
+          show_help
+          exit 0
+        end
+      end
+    end
+
+    # Applies every --vm given after the command (e.g. `create --vm both`) and removes
+    # it from argv. The global parser stops at the command name, so without this step
+    # test/status/watch ignore the option, create rejects it, and delete reads it as an
+    # abbreviated --vm-id. Only the exact name matches, which leaves --vm-id to delete.
+    def parse_trailing_vm_options!(argv)
+      while (index = argv.index { |arg| arg.match?(/\A--vm(=|\z)/) })
+        length = argv[index] == '--vm' ? 2 : 1
+        @global_parser.order!(argv.slice!(index, length))
+      end
+    end
 
     # Removes --speculative / --no-speculative from argv (they may appear anywhere,
     # before or after the command) and returns true/false, or nil when not given.
